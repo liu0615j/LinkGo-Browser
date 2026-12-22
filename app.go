@@ -29,7 +29,11 @@ type app struct {
 	findBrowserFn   func() (string, string)
 	launchBrowserFn func(path string, args []string) (*exec.Cmd, error)
 	// 自动换节点重试上限（测试可调小）。
-	autoDelayOff      bool // 测试可关掉导入后后台测延迟
+	autoDelayOff bool // 测试可关掉导入后后台测延迟
+	// updatingSources 记正在一键更新的订阅 ID，防重复点击并发拉取
+	// （面板按钮也会禁用，这里是后端兜底）。
+	updatingMu        sync.Mutex
+	updatingSources   map[string]bool
 	maxOpenAttempts   int
 	openTotalTimeout  time.Duration
 	perAttemptTimeout time.Duration
@@ -68,12 +72,14 @@ func (a *app) routes() http.Handler {
 	mux.HandleFunc("/api/ping", a.handlePing)
 	mux.HandleFunc("/api/state", a.handleState)
 	mux.HandleFunc("/api/import", a.handleImport)
+	mux.HandleFunc("/api/sources/update", a.handleUpdateSource)
 	mux.HandleFunc("/api/sources/delete", a.handleDeleteSource)
 	mux.HandleFunc("/api/nodes/delete", a.handleDeleteNode)
 	mux.HandleFunc("/api/delay", a.handleDelay)
 	mux.HandleFunc("/api/envs/create", a.handleCreateEnvs)
 	mux.HandleFunc("/api/envs/update", a.handleUpdateEnv)
 	mux.HandleFunc("/api/envs/assign", a.handleAssign)
+	mux.HandleFunc("/api/envs/assign-missing", a.handleAssignMissing)
 	mux.HandleFunc("/api/envs/open", a.handleOpenEnv)
 	mux.HandleFunc("/api/envs/close", a.handleCloseEnv)
 	mux.HandleFunc("/api/envs/delete", a.handleDeleteEnv)
@@ -236,10 +242,14 @@ func (a *app) handleState(w http.ResponseWriter, r *http.Request) {
 		Kind           string `json:"kind"`
 		NodeCount      int    `json:"nodeCount"`
 		SupportedCount int    `json:"supportedCount"`
+		// CanUpdate 只暴露能不能一键更新（本机存了订阅链接），
+		// 链接本身绝不出现在状态接口里。
+		CanUpdate bool `json:"canUpdate"`
 	}
 	sources := make([]sourceView, 0, len(a.st.data.Sources))
 	for _, src := range a.st.data.Sources {
-		sv := sourceView{ID: src.ID, Label: configimport.SourceLabel(src.Profile), Kind: configimport.SourceKind(src.Profile)}
+		sv := sourceView{ID: src.ID, Label: configimport.SourceLabel(src.Profile), Kind: configimport.SourceKind(src.Profile),
+			CanUpdate: configimport.SourceKind(src.Profile) == "subscription" && strings.TrimSpace(src.SubscriptionURL) != ""}
 		if src.Profile != nil {
 			sv.NodeCount = len(src.Profile.Nodes)
 		}
@@ -259,6 +269,9 @@ func (a *app) handleState(w http.ResponseWriter, r *http.Request) {
 	envViews := make([]envView, 0, len(a.st.data.Envs))
 	for _, e := range a.st.data.Envs {
 		ev := envView{Env: e}
+		// 节点身份（服务器/端口）只存本机供对回，状态接口不暴露
+		// 完整服务器地址（与节点列表 maskServer 同一口径）。
+		ev.NodeProtocol, ev.NodeServer, ev.NodePort = "", "", 0
 		if run, ok := a.st.running[e.ID]; ok {
 			ev.Running = true
 			ev.ExitIP = run.ExitIP
@@ -316,7 +329,7 @@ func (a *app) handleImport(w http.ResponseWriter, r *http.Request) {
 	var profile *configimport.Profile
 	var err error
 	if isSub {
-		ctx, cancel := context.WithTimeout(r.Context(), 75*time.Second)
+		ctx, cancel := context.WithTimeout(r.Context(), 105*time.Second) // 抓取总预算 90s + 解析/保存余量
 		defer cancel()
 		profile, err = configimport.FetchSubscription(ctx, content)
 		if err != nil {
@@ -338,9 +351,49 @@ func (a *app) handleImport(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	sanitizeProfileForStore(profile)
+	// 订阅链接原文只存本机 data 文件供「更新节点」用，不进日志/
+	// 状态接口/备份；手动粘贴导入不存链接。
+	subURL := ""
+	if isSub {
+		subURL = content
+	}
 	a.st.mu.Lock()
-	a.st.data.Sources = configimport.UpsertSource(a.st.data.Sources, profile, newID)
+	a.st.data.Sources = configimport.UpsertSource(a.st.data.Sources, profile, subURL, newID)
+	// 订阅删掉后重新导入来源 ID 会变：把「节点没了」的环境
+	// 自动对回同一个节点，不用逐个手动重新分配。
+	envsBefore := append([]Env(nil), a.st.data.Envs...)
+	rebound := a.st.rebindMissingEnvsLocked()
+	// 对不回原节点的（新一批节点名全变了）直接批量补分，
+	// 优先同国家，不用用户再逐个点自动换。
+	assigned := a.st.assignMissingEnvsLocked()
 	saveErr := a.st.saveLocked()
+	if saveErr != nil {
+		a.st.data.Envs = envsBefore // 保存失败就还原环境绑定
+	}
+	supported, untested := a.supportedAndUntestedLocked()
+	a.st.mu.Unlock()
+	if saveErr != nil {
+		writeErr(w, "保存失败，请检查磁盘空间后重试")
+		return
+	}
+	autoDelay := a.startAutoDelay(untested)
+	warnings := make([]string, 0, len(profile.Warnings))
+	for _, wn := range profile.Warnings {
+		warnings = append(warnings, friendlyErrorText(wn))
+	}
+	logLine(a.st.dir, fmt.Sprintf("导入一份配置，节点 %d 个（刷新=%v）", len(profile.Nodes), alreadyImported))
+	writeJSON(w, map[string]any{
+		"ok": true, "nodeCount": len(profile.Nodes),
+		"totalSupported": supported, "warnings": warnings,
+		"refreshed": alreadyImported, "autoDelay": autoDelay,
+		"reboundEnvs": rebound, "assignedEnvs": len(assigned.Assigned),
+		"assigned": assigned.Assigned, "assignRemaining": assigned.Remaining,
+	})
+}
+
+// supportedAndUntestedLocked 数全部可用节点，并挑出还没测过延迟
+// 的可用节点（UDP 协议跳过）。调用方须持有 a.st.mu。
+func (a *app) supportedAndUntestedLocked() (int, []nodeEntry) {
 	supported := 0
 	var untested []nodeEntry
 	for _, n := range a.st.allNodesLocked() {
@@ -351,30 +404,157 @@ func (a *app) handleImport(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	a.st.mu.Unlock()
-	if saveErr != nil {
-		writeErr(w, "保存失败，请检查磁盘空间后重试")
+	return supported, untested
+}
+
+// startAutoDelay 导入/更新后后台自动测一遍新节点延迟（不卡界面），
+// 建环境/自动换节点时就能优先分到测通的节点，避开死节点。
+func (a *app) startAutoDelay(untested []nodeEntry) bool {
+	if len(untested) == 0 || a.autoDelayOff {
+		return false
+	}
+	if len(untested) > 300 {
+		untested = untested[:300]
+	}
+	go a.measureAndStoreDelays(untested)
+	return true
+}
+
+// handleUpdateSource 一键更新一条订阅的节点：用本机保存的订阅
+// 链接重新拉取，成功才替换这条的节点（保留来源 ID 与链接，
+// 不新增一条）；失败保留旧节点不动。更新不删环境、不动登录
+// 状态；环境分到的旧节点更新后没了先自动对回同一个节点，
+// 对不上的状态接口会标 NodeMissing，
+// 打开时走现有的自动换节点路径，不会裸连或直连兜底。
+// 订阅链接绝不出现在响应、日志和错误文案里。
+func (a *app) handleUpdateSource(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ID string `json:"id"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeErr(w, "请求不对")
 		return
 	}
-	// 导入后后台自动测一遍延迟（不卡导入），建环境/自动换节点时
-	// 就能优先分到测通的节点，避开死节点。
-	autoDelay := false
-	if len(untested) > 0 && !a.autoDelayOff {
-		if len(untested) > 300 {
-			untested = untested[:300]
+	a.st.mu.Lock()
+	var subURL, kind string
+	found := false
+	for _, src := range a.st.data.Sources {
+		if src.ID == req.ID {
+			found = true
+			kind = configimport.SourceKind(src.Profile)
+			subURL = strings.TrimSpace(src.SubscriptionURL)
+			break
 		}
-		autoDelay = true
-		go a.measureAndStoreDelays(untested)
 	}
+	a.st.mu.Unlock()
+	if !found {
+		writeErr(w, "这条订阅已经不在了")
+		return
+	}
+	if kind != "subscription" {
+		writeErrCode(w, "这条是手动粘贴导入的，没有订阅链接，不能一键更新。要更新就把新节点粘贴到下面导入框，再点一次「导入」。", "manual_source")
+		return
+	}
+	if subURL == "" {
+		// 旧版导入的订阅没存链接：让用户把同一条链接在导入框
+		// 再导入一次，那次导入会把链接存到本机，以后就能一键更新。
+		writeErrCode(w, "这条订阅是旧版导入的，这台电脑里还没存它的链接。把同一条订阅链接粘贴到下面导入框、再导入一次，以后就能点「更新节点」一键更新了。旧节点还在，不受影响。", "need_reimport")
+		return
+	}
+	// 防重复点击：同一条订阅同时只允许一个更新在跑。
+	a.updatingMu.Lock()
+	if a.updatingSources == nil {
+		a.updatingSources = map[string]bool{}
+	}
+	if a.updatingSources[req.ID] {
+		a.updatingMu.Unlock()
+		writeErrCode(w, "这条订阅正在更新，等一下就好，不用重复点。", "updating")
+		return
+	}
+	a.updatingSources[req.ID] = true
+	a.updatingMu.Unlock()
+	defer func() {
+		a.updatingMu.Lock()
+		delete(a.updatingSources, req.ID)
+		a.updatingMu.Unlock()
+	}()
+
+	ctx, cancel := context.WithTimeout(r.Context(), 105*time.Second) // 抓取总预算 90s + 解析/保存余量
+	defer cancel()
+	profile, err := configimport.FetchSubscription(ctx, subURL)
+	if err != nil {
+		writeErrCode(w, "更新失败："+friendlyErrorText(err.Error())+"。旧节点还在，可以照常用，过一会儿再点「更新节点」试试。", "update_failed")
+		return
+	}
+	sanitizeProfileForStore(profile)
+	a.st.mu.Lock()
+	idx := -1
+	for i, src := range a.st.data.Sources {
+		if src.ID == req.ID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		// 更新期间这条被删掉了：不把已删的订阅复活。
+		a.st.mu.Unlock()
+		writeErr(w, "这条订阅已经删掉了，更新结果没有保存。")
+		return
+	}
+	oldProfile := a.st.data.Sources[idx].Profile
+	// 清掉更新后消失的旧节点的延迟/出口缓存，免得以后同名节点
+	// 误用旧记录；还在的节点记录保留。
+	newKeys := map[string]bool{}
+	for _, n := range profile.Nodes {
+		newKeys[nodeKey(req.ID, n)] = true
+	}
+	if oldProfile != nil {
+		for _, n := range oldProfile.Nodes {
+			k := nodeKey(req.ID, n)
+			if !newKeys[k] {
+				delete(a.st.data.Delays, k)
+				delete(a.st.data.NodeExits, k)
+			}
+		}
+	}
+	a.st.data.Sources[idx].Profile = profile
+	a.st.data.Sources[idx].SubscriptionURL = subURL
+	// 更新后节点身份没变的环境自动对回（来源 ID 不变时本就对得上，
+	// 这里兜住旧版环境补记身份等情形）；对不上的保留 NodeMissing，
+	// 打开时走自动换节点，不用逐个手动重新分配。
+	envsBefore := append([]Env(nil), a.st.data.Envs...)
+	rebound := a.st.rebindMissingEnvsLocked()
+	// 更新后旧节点没了又对不回的，直接批量补分新节点
+	// （优先同国家），不用逐个环境点自动换。
+	assigned := a.st.assignMissingEnvsLocked()
+	saveErr := a.st.saveLocked()
+	if saveErr != nil {
+		a.st.data.Sources[idx].Profile = oldProfile // 保存失败就还原旧节点
+		a.st.data.Envs = envsBefore
+		a.st.mu.Unlock()
+		writeErr(w, "更新没保存上：保存失败，请检查磁盘空间后重试。旧节点还在，可以照常用。")
+		return
+	}
+	supportedHere := 0
+	for _, n := range a.st.allNodesLocked() {
+		if n.SourceID == req.ID && n.Supported {
+			supportedHere++
+		}
+	}
+	totalSupported, untested := a.supportedAndUntestedLocked()
+	a.st.mu.Unlock()
+	autoDelay := a.startAutoDelay(untested)
 	warnings := make([]string, 0, len(profile.Warnings))
 	for _, wn := range profile.Warnings {
 		warnings = append(warnings, friendlyErrorText(wn))
 	}
-	logLine(a.st.dir, fmt.Sprintf("导入一份配置，节点 %d 个（刷新=%v）", len(profile.Nodes), alreadyImported))
+	logLine(a.st.dir, fmt.Sprintf("更新一条订阅，节点 %d 个", len(profile.Nodes)))
 	writeJSON(w, map[string]any{
-		"ok": true, "nodeCount": len(profile.Nodes),
-		"totalSupported": supported, "warnings": warnings,
-		"refreshed": alreadyImported, "autoDelay": autoDelay,
+		"ok": true, "updated": true, "nodeCount": len(profile.Nodes),
+		"supportedCount": supportedHere, "totalSupported": totalSupported,
+		"warnings": warnings, "autoDelay": autoDelay, "reboundEnvs": rebound,
+		"assignedEnvs": len(assigned.Assigned), "assigned": assigned.Assigned,
+		"assignRemaining": assigned.Remaining,
 	})
 }
 
@@ -663,8 +843,7 @@ func (a *app) handleCreateEnvs(w http.ResponseWriter, r *http.Request) {
 			env.Country = ""
 		} else {
 			n := chosen[i]
-			env.NodeKey = n.Key
-			env.NodeName = n.Node.Name
+			env.bindNode(n)
 			env.Country = n.Country
 			env.Fingerprint = newFingerprint(n.Country)
 		}
@@ -715,6 +894,30 @@ func (a *app) handleUpdateEnv(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{"ok": true})
 }
 
+// handleAssignMissing 给所有「节点没了」的环境一次批量分配
+// 节点（只绑节点、不打开窗口）：优先分原来国家的、延迟测通
+// 的节点，绝不共用、绝不直连兜底；节点不够时分到哪算哪并
+// 报还剩几个。tai 的节点已导入好时，打开面板点一次按钮就
+// 全分好，不用逐个环境点「自动换可用节点」。
+func (a *app) handleAssignMissing(w http.ResponseWriter, r *http.Request) {
+	a.st.mu.Lock()
+	defer a.st.mu.Unlock()
+	envsBefore := append([]Env(nil), a.st.data.Envs...)
+	res := a.st.assignMissingEnvsLocked()
+	if len(res.Assigned) > 0 {
+		if err := a.st.saveLocked(); err != nil {
+			a.st.data.Envs = envsBefore
+			writeErr(w, "分配没保存上：保存失败，请检查磁盘空间后重试。环境还是原样，没被改动。")
+			return
+		}
+		logLine(a.st.dir, fmt.Sprintf("批量分配节点：分好 %d 个环境，还剩 %d 个没分到", len(res.Assigned), res.Remaining))
+	}
+	writeJSON(w, map[string]any{
+		"ok": true, "assignedEnvs": len(res.Assigned),
+		"assigned": res.Assigned, "assignRemaining": res.Remaining,
+	})
+}
+
 func (a *app) handleAssign(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ID      string `json:"id"`
@@ -738,8 +941,7 @@ func (a *app) handleAssign(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Direct {
 		env.Direct = true
-		env.NodeKey = ""
-		env.NodeName = ""
+		env.unbindNode()
 		env.Country = ""
 	} else {
 		used := a.st.usedNodeKeysLocked()
@@ -760,8 +962,7 @@ func (a *app) handleAssign(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		env.Direct = false
-		env.NodeKey = found.Key
-		env.NodeName = found.Node.Name
+		env.bindNode(*found)
 		// 国家变了就同步语言/时区，其余指纹保持不变。
 		// 已成功打开过的环境不改语言/时区，免得登录状态对不上。
 		if found.Country != env.Country {
@@ -1115,9 +1316,10 @@ func (a *app) handleOpenEnv(w http.ResponseWriter, r *http.Request) {
 		a.st.mu.Lock()
 		if ep := a.findEnvLocked(env.ID); ep != nil {
 			if swapped {
-				ep.NodeKey = cand.Key
-				ep.NodeName = cand.Node.Name
+				ep.bindNode(cand)
 				ep.Country = cand.Country
+			} else if ep.NodeProtocol == "" || ep.NodeServer == "" || ep.NodePort == 0 {
+				ep.bindNode(cand) // 旧版环境补记节点身份
 			}
 			if !ep.OpenedOnce && actualCountry != "" {
 				applyLocaleToFingerprint(&ep.Fingerprint, actualCountry)
@@ -1263,9 +1465,11 @@ func (a *app) handleQuit(w http.ResponseWriter, r *http.Request) {
 
 var _ = sort.Strings
 
-// sanitizeProfileForStore 落盘前去掉秘密原文：订阅链接只留域名+哈希
-// （够界面显示和重复导入识别，token 不进硬盘）；节点原始 URI 与
-// Clash 原文不存，连接所需的参数已在 Params 里。
+// sanitizeProfileForStore 落盘前去掉 Profile 里的秘密原文：
+// Profile.SourceURL 只留域名+哈希（够界面显示和重复导入识别）；
+// 订阅链接原文单独存在 StoredSource.SubscriptionURL，只在本机
+// data 文件里供「更新节点」用，不进日志/状态接口/备份。
+// 节点原始 URI 与 Clash 原文不存，连接参数已在 Params 里。
 func sanitizeProfileForStore(profile *configimport.Profile) {
 	if profile == nil {
 		return

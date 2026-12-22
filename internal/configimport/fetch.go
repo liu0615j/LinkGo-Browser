@@ -16,9 +16,14 @@ import (
 )
 
 const (
-	// DefaultFetchTimeout 是单次订阅抓取尝试的默认超时；
-	// 换 UA 重试的总超时默认 60s（见 FetchSubscription）。
-	DefaultFetchTimeout = 15 * time.Second
+	// DefaultFetchTimeout 是单次订阅抓取尝试的默认超时（含下完
+	// body）。慢订阅/慢代理下 body 可能要几十秒，给足 45s，
+	// 不让第一次尝试在 15s 就撞线、总预算还没用上。
+	DefaultFetchTimeout = 45 * time.Second
+	// DefaultFetchTotalTimeout 是含换 UA 重试的总超时默认 90s：
+	// 第一次尝试慢但能下完时不被总预算掐断，解析失败换 UA 时
+	// 也有余量；界面最多等约 90s，不无限等。
+	DefaultFetchTotalTimeout = 90 * time.Second
 	// DefaultMaxSubscriptionBytes 是订阅内容大小上限（10 MB）。
 	DefaultMaxSubscriptionBytes = 10 << 20
 	// DefaultUserAgent 是抓取订阅时发送的 UA。
@@ -39,7 +44,7 @@ type Fetcher struct {
 	// 生产为 nil 时读真实注册表/环境变量。
 	systemProxy func() systemProxyState
 	getenv      func(string) string
-	// Timeout 是含换 UA 重试的总超时，为 0 时默认 60s。
+	// Timeout 是含换 UA 重试的总超时，为 0 时默认 90s。
 	Timeout time.Duration
 	// UserAgent 为空时使用 DefaultUserAgent。
 	UserAgent string
@@ -69,7 +74,7 @@ var subscriptionUserAgents = []string{
 // FetchSubscription 抓取订阅链接，自动识别返回内容格式并解析成 Profile。
 // 第一次返回的内容解析不了（或服务器按 UA 拒绝）时，自动换常见
 // 客户端 UA 重试同一链接，直到解析成功；每次重试仍走原有选路
-// （系统代理/直连回退）。总超时默认 60s。
+// （系统代理/直连回退）。总超时默认 90s。
 // Profile.Source 为 subscription，DetectedFormat 记录内容实际格式。
 func (f *Fetcher) FetchSubscription(ctx context.Context, subscriptionURL string) (*Profile, error) {
 	subscriptionURL = strings.TrimSpace(subscriptionURL)
@@ -80,7 +85,7 @@ func (f *Fetcher) FetchSubscription(ctx context.Context, subscriptionURL string)
 
 	totalTimeout := f.Timeout
 	if totalTimeout <= 0 {
-		totalTimeout = 60 * time.Second
+		totalTimeout = DefaultFetchTotalTimeout
 	}
 	ctx, cancel := context.WithTimeout(ctx, totalTimeout)
 	defer cancel()
@@ -140,10 +145,11 @@ func (f *Fetcher) FetchSubscription(ctx context.Context, subscriptionURL string)
 // （HTML/JSON/YAML/文本，网络层失败时为空）；retryable 表示
 // 换 UA 重试可能成功（解析失败、按 UA 拒绝等）。
 func (f *Fetcher) fetchOnce(ctx context.Context, subscriptionURL string, parsed *url.URL, ua string, totalTimeout time.Duration) (*Profile, string, bool, error) {
-	// 单次尝试最多 15s，给后续 UA 留时间；总超时更短时以总超时为准。
+	// 单次尝试最多 DefaultFetchTimeout（45s，含下完 body），
+	// 给后续 UA 留时间；总超时更短时以总超时为准。
 	attemptTimeout := totalTimeout
-	if attemptTimeout > 15*time.Second {
-		attemptTimeout = 15 * time.Second
+	if attemptTimeout > DefaultFetchTimeout {
+		attemptTimeout = DefaultFetchTimeout
 	}
 	attemptCtx, cancel := context.WithTimeout(ctx, attemptTimeout)
 	defer cancel()
@@ -156,7 +162,7 @@ func (f *Fetcher) fetchOnce(ctx context.Context, subscriptionURL string, parsed 
 	req.Header.Set("User-Agent", ua)
 	req.Header.Set("Accept", "*/*")
 
-	resp, err := f.doFetch(attemptCtx, req, attemptTimeout)
+	resp, cancelFetch, err := f.doFetch(attemptCtx, req, attemptTimeout)
 	if err != nil {
 		if ctx.Err() != nil || attemptCtx.Err() != nil ||
 			errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
@@ -168,6 +174,10 @@ func (f *Fetcher) fetchOnce(ctx context.Context, subscriptionURL string, parsed 
 		}
 		return nil, "", false, fmt.Errorf("抓取订阅失败：%s。请检查网络和链接", friendlyNetError(err))
 	}
+	// cancelFetch 必须等 body 读完/关掉之后再调用：提前取消请求
+	// context 会把还没下完的 body 读断（慢订阅报「读取超时」）。
+	// defer 后进先出：先关 Body，再 cancel。
+	defer cancelFetch()
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
@@ -258,34 +268,53 @@ func unwrapURLError(err error) error {
 // doFetch 执行抓取请求。注入 Client 时原样单次执行；默认选路时
 // 按 环境变量代理 > Windows 系统代理 > 直连 选第一跳，经代理的
 // 第一次尝试在连接层失败（请求未送达订阅服务器）则回退直连一次。
-func (f *Fetcher) doFetch(ctx context.Context, req *http.Request, timeout time.Duration) (*http.Response, error) {
+//
+// 返回的 cancel 必须由调用方在读完并关掉 resp.Body 之后调用，
+// 绝不能在返回 resp 前先 cancel：取消请求 context 会中断后续
+// body 读取，慢订阅会被读断成「读取订阅超时（没下完）」。
+// 出错时 cancel 已在内部调用，返回的 cancel 是空操作。
+func (f *Fetcher) doFetch(ctx context.Context, req *http.Request, timeout time.Duration) (*http.Response, context.CancelFunc, error) {
+	noop := func() {}
 	if f.Client != nil {
-		return f.Client.Do(req)
+		resp, err := f.Client.Do(req)
+		return resp, noop, err
 	}
 	proxyURL := f.selectProxy(req.URL)
 	if proxyURL == nil {
-		return (&http.Client{Transport: fetchTransport(nil)}).Do(req)
+		resp, err := (&http.Client{Transport: fetchTransport(nil)}).Do(req)
+		return resp, noop, err
 	}
 
-	// 给直连回退留时间：经代理第一次尝试最多用 timeout-5s
-	// （timeout 太短时不预留，第一次尝试用满）。
-	attemptTimeout := timeout
+	// 经代理只给「连上并拿到响应头」设时限，给直连回退和下 body
+	// 留时间：最多 timeout-5s 且不超过 20s（拨号/TLS 本身各 5s，
+	// 20s 还拿不到响应头基本是代理/服务器卡死）；timeout 太短时
+	// 不预留，第一次尝试用满。响应头一到就停掉这个计时，body
+	// 改由外层 ctx 的总预算管，慢速下 body 不被代理时限掐断。
+	headerTimeout := timeout
 	if timeout >= 10*time.Second {
-		attemptTimeout = timeout - 5*time.Second
+		headerTimeout = timeout - 5*time.Second
+		if headerTimeout > 20*time.Second {
+			headerTimeout = 20 * time.Second
+		}
 	}
-	attemptCtx, cancel := context.WithTimeout(ctx, attemptTimeout)
+	attemptCtx, cancel := context.WithCancel(ctx)
+	timer := time.AfterFunc(headerTimeout, cancel)
 	resp, err := (&http.Client{Transport: fetchTransport(proxyURL)}).Do(req.Clone(attemptCtx))
-	attemptTimedOut := attemptCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil
-	cancel()
+	timer.Stop()
 	if err == nil {
-		return resp, nil
+		// body 还没读完：cancel 交给调用方，读完关掉后再调用。
+		return resp, cancel, nil
 	}
+	attemptTimedOut := attemptCtx.Err() != nil && ctx.Err() == nil
+	cancel()
 	if ctx.Err() != nil || (!attemptTimedOut && !isConnectionLayerError(err)) {
-		return nil, err
+		return nil, noop, err
 	}
 	// 连接层失败且请求未送达：系统代理可能指向失效地址，
-	// 回退直连再试一次（剩余时间由外层 ctx 控制）。
-	return (&http.Client{Transport: fetchTransport(nil)}).Do(req.Clone(ctx))
+	// 回退直连再试一次（剩余时间由外层 ctx 控制，body 同样
+	// 在外层 ctx 预算内读完，不提前取消）。
+	resp, err = (&http.Client{Transport: fetchTransport(nil)}).Do(req.Clone(ctx))
+	return resp, noop, err
 }
 
 // selectProxy 按 环境变量 > Windows 系统代理 的顺序选代理，

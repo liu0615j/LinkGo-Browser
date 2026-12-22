@@ -12,11 +12,11 @@ import (
 // 0.1.4 只换正式图标并升版本：旧版 0.1.3 在运行时双击新版仍走
 // 一键替换提示，数据目录不变（环境/订阅/登录状态不丢）。
 func TestVersion014ReplaceAndDataDir(t *testing.T) {
-	if AppVersion != "0.1.5" {
+	if AppVersion != "0.1.9" {
 		t.Fatalf("version not bumped: %s", AppVersion)
 	}
 	if decideInstanceAction("0.1.3", AppVersion, true) != actionPromptReplace {
-		t.Fatal("0.1.4 running + 0.1.5 double-click should prompt replace")
+		t.Fatal("old version running + new version double-click should prompt replace")
 	}
 	if decideInstanceAction(AppVersion, AppVersion, true) != actionOpenPanel {
 		t.Fatal("same version should open panel")

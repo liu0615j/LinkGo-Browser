@@ -16,7 +16,7 @@
   .spacer { flex:1; }
   .open-count { font-size:14px; background:#eef4ff; color:#1a56db; padding:6px 12px; border-radius:999px; }
   .open-count.warn { background:#fff4e0; color:#b25e00; }
-  main { max-width:1080px; margin:18px auto; padding:0 14px 60px; }
+  main { width:100%; margin:18px 0 0; padding:0 18px 60px; }
   section { background:#fff; border:1px solid #e3e6ea; border-radius:12px; padding:18px; margin-bottom:16px; }
   section h2 { margin:0 0 6px; font-size:17px; }
   .hint { color:#666; font-size:13px; line-height:1.6; margin:4px 0 12px; }
@@ -61,6 +61,8 @@
   .env-actions button { margin:2px 0; }
   .no-node { background:#fff4e0; color:#7a4a00; border-radius:10px; padding:12px 14px; margin-top:12px; font-size:14px; line-height:1.6; display:none; }
   .no-node button { margin-left:10px; }
+  .missing-bar { background:#fff4e0; color:#7a4a00; border:1px solid #f0d9a8; border-radius:10px; padding:12px 14px; margin:0 0 12px; font-size:14px; line-height:1.6; display:none; }
+  .missing-bar button { margin-left:10px; }
   @media (max-width:760px) {
     header { padding:10px 12px; gap:8px; }
     header h1 { font-size:17px; }
@@ -102,6 +104,7 @@
   <section id="envSection">
     <h2>环境列表</h2>
     <p class="hint">点「打开」会先检查节点通不通并实测出口 IP，通了、且出口 IP 和已打开的环境不一样才打开浏览器；节点连不通或出口 IP 重复时会自动换一个（以前打开过的环境不会擅自换，会给你一键自动换按钮）；实在没有合适的就拦下，<b>不会用你家 IP 裸着打开，也不会两个环境用同一个 IP</b>。打开后页面上会写出口 IP 和地区。同时开太多会占内存、电脑变卡，建议一次开 10 个以内。</p>
+    <div class="missing-bar" id="missingBar"></div>
     <div class="row">
       <input type="text" id="search" placeholder="搜索环境名 / 分组 / 备注" style="flex:1;min-width:160px">
       <button id="exportBtn">导出备份</button>
@@ -114,7 +117,7 @@
 
   <section id="importSection">
     <h2>导入节点</h2>
-    <p class="hint">软件里不带节点。把你的<b>订阅链接</b>，或节点链接（ss / vmess / vless / trojan / hy2 / tuic / anytls / socks / http，每行一个）粘贴到下面。导入后输入框会自动清空，链接不会显示出来。订阅列表默认收起，点一行展开看节点。</p>
+    <p class="hint">软件里不带节点。把你的<b>订阅链接</b>，或节点链接（ss / vmess / vless / trojan / hy2 / tuic / anytls / socks / http，每行一个）粘贴到下面。导入后输入框会自动清空，链接不会显示出来。订阅链接只存在这台电脑上，供每条订阅旁边的「更新节点」按钮重新拉取最新节点用，不会上传；备份文件不含订阅链接。订阅列表默认收起，点一行展开看节点。</p>
     <textarea id="importText" placeholder="在这里粘贴订阅链接或节点链接"></textarea>
     <div class="row">
       <button class="primary" id="importBtn">导入</button>
@@ -148,7 +151,9 @@
 "use strict";
 var state = null;
 var expandedSources = {}; // 哪些订阅展开了节点列表（默认全收起，刷新后保持）
+var updatingSources = {}; // 正在一键更新的订阅，按钮禁用防重复点（定时刷新重渲染后也保持）
 var busyOpen = false;     // 正在打开环境，防重复点
+var assigningMissing = false; // 正在批量分配节点，按钮禁用防重复点
 function $(id){ return document.getElementById(id); }
 function esc(s){ return String(s==null?"":s).replace(/[&<>"']/g, function(c){ return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]; }); }
 // banner 不再把页面滚回顶部（那是 tai 说的页面向上跑），
@@ -179,6 +184,20 @@ function delayHTML(d){
     return '<span class="delay ' + cls + '">' + d.ms + ' ms</span>';
   }
   return '<span class="delay none">连不上</span>';
+}
+
+// 把批量分配结果说成人话：分了几个、哪几个换了国家、还剩几个。
+function assignMsg(r){
+  var msg = "";
+  if(r.assignedEnvs) msg += "已给 " + r.assignedEnvs + " 个没节点的环境分好节点，不用逐个点了，每个环境分到哪个节点看下面环境列表。";
+  var changed = (r.assigned || []).filter(function(x){ return x.countryChanged; });
+  if(changed.length){
+    msg += "其中 " + changed.map(function(x){
+      return "「" + x.envName + "」原来是" + x.fromCountry + "、这次分到" + x.toCountry + "节点";
+    }).join("；") + "（同国家的空闲节点不够，语言和时区没改）。";
+  }
+  if(r.assignRemaining) msg += "还剩 " + r.assignRemaining + " 个环境没分到节点（空闲节点不够），先导入更多节点，再点一次「给没节点的环境自动分配节点」。";
+  return msg;
 }
 function refresh(){
   var y = window.scrollY;
@@ -213,6 +232,11 @@ function render(){
       '<span class="small">' + src.supportedCount + " / " + src.nodeCount + ' 个可用</span>' +
       '<span class="small">' + (expanded ? "点一下收起" : "点一下展开看节点") + '</span>' +
       '<span class="spacer" style="flex:1"></span>' +
+      (src.kind === "subscription"
+        ? '<button class="primary" data-act="update-src" data-id="' + src.id + '"' +
+          (updatingSources[src.id] ? ' disabled' : '') + '>' +
+          (updatingSources[src.id] ? "更新中…" : "更新节点") + '</button>'
+        : '') +
       '<button data-act="delay-src" data-id="' + src.id + '">测延迟</button>' +
       '<button class="danger" data-act="del-src" data-id="' + src.id + '">删除这条</button></div>';
     if(!expanded) return; // 默认收起：100 个节点不摊开，面板不拉长
@@ -229,6 +253,23 @@ function render(){
     html += "</table></div>";
   });
   $("sources").innerHTML = html;
+  // 没节点的环境：醒目提示 + 一键批量分配按钮（点一次全分好，
+  // 不打开窗口）。没有这类环境时整条隐藏。
+  var missingCount = state.envs.filter(function(e){ return e.nodeMissing; }).length;
+  var mbar = $("missingBar");
+  if(missingCount > 0){
+    mbar.style.display = "block";
+    mbar.innerHTML = "有 <b>" + missingCount + " 个环境还没有节点</b>（红字「节点没了」）。" +
+      (free > 0
+        ? "点右边按钮一次全部分好，优先分原来国家的节点，不会打开窗口。"
+        : "现在没有空闲节点，先在下面「导入节点」导入节点，再回来点按钮分配。") +
+      '<button class="primary" data-act="assign-missing"' +
+      (assigningMissing || free === 0 ? " disabled" : "") + ">" +
+      (assigningMissing ? "分配中…" : "给没节点的环境自动分配节点") + "</button>";
+  } else {
+    mbar.style.display = "none";
+    mbar.innerHTML = "";
+  }
   // 环境区
   var q = $("search").value.trim().toLowerCase();
   var envs = state.envs.filter(function(e){
@@ -328,17 +369,57 @@ document.addEventListener("click", function(ev){
   }
   var act = btn.getAttribute("data-act"), id = btn.getAttribute("data-id");
   if(act === "del-src"){
-    if(!confirm("删除这条订阅/导入？它带来的节点会一起删掉，已经分到这些节点的环境要重新分配节点。")) return;
+    if(!confirm("删除这条订阅/导入？它带来的节点会一起删掉，环境和登录状态还在；以后重新导入同一条订阅，环境会自动对上原来的节点，对不上的也会自动分配新节点。")) return;
     btn.disabled = true;
     api("/api/sources/delete", {id:id}).then(refresh).catch(function(e){ banner(e.message, "error"); });
   } else if(act === "del-node"){
     if(!confirm("删除节点「" + btn.getAttribute("data-name") + "」？")) return;
     api("/api/nodes/delete", {key:id}).then(refresh).catch(function(e){ banner(e.message, "error"); });
+  } else if(act === "update-src"){
+    if(updatingSources[id]) return;
+    updatingSources[id] = true;
+    btn.disabled = true; btn.textContent = "更新中…";
+    var goImport = false;
+    banner("正在更新节点，稍等…更新好之前旧节点照常用。", "info");
+    api("/api/sources/update", {id:id}).then(function(r){
+      var msg = "节点已更新：这条订阅现在 " + r.nodeCount + " 个节点、" +
+        r.supportedCount + " 个可用（现在共有 " + r.totalSupported + " 个可用节点）。";
+      if(r.reboundEnvs) msg += r.reboundEnvs + " 个环境已自动对上原来的节点，不用重新分配。";
+      msg += assignMsg(r);
+      if(r.autoDelay) msg += "正在后台测新节点延迟。";
+      if(r.warnings && r.warnings.length) msg += " 有 " + r.warnings.length + " 行没识别已跳过。";
+      banner(msg, "ok");
+    }).catch(function(e){
+      banner(e.message, e.code === "need_reimport" || e.code === "manual_source" ? "info" : "error");
+      if(e.code === "need_reimport" || e.code === "manual_source") goImport = true;
+    }).then(function(){
+      delete updatingSources[id];
+      return refresh().then(function(){
+        if(goImport){
+          // 带用户到下面导入框，粘贴同一条订阅链接再导入一次即可。
+          $("importSection").scrollIntoView({behavior:"smooth", block:"start"});
+          setTimeout(function(){ $("importText").focus(); }, 400);
+        }
+      });
+    });
   } else if(act === "delay-src"){
     btn.disabled = true; btn.textContent = "测速中…";
     api("/api/delay", {sourceId:id}).then(function(r){
       banner("测完：" + r.tested + " 个节点，" + r.reachable + " 个连得上。", "ok"); return refresh();
     }).catch(function(e){ banner(e.message, "error"); refresh(); });
+  } else if(act === "assign-missing"){
+    if(assigningMissing) return;
+    assigningMissing = true;
+    btn.disabled = true; btn.textContent = "分配中…";
+    api("/api/envs/assign-missing", {}).then(function(r){
+      var msg = assignMsg(r) || "没有没节点的环境，不用分配。";
+      banner(msg, r.assignRemaining ? "info" : "ok");
+    }).catch(function(e){
+      banner(e.message, "error");
+    }).then(function(){
+      assigningMissing = false;
+      return refresh();
+    });
   } else if(act === "open-env"){
     openEnv(id, false);
   } else if(act === "auto-swap-env"){
@@ -393,9 +474,11 @@ $("importBtn").onclick = function(){
     expandedSources = {}; // 导入后收起节点列表，只显示一行
     var msg = (r.refreshed ? "这条订阅已刷新" : "导入成功") + "，这次 " + r.nodeCount +
       " 个节点，现在共有 " + r.totalSupported + " 个可用节点。";
+    if(r.reboundEnvs) msg += r.reboundEnvs + " 个环境已自动对上原来的节点，不用重新分配。";
+    msg += assignMsg(r);
     if(r.autoDelay) msg += "正在后台测延迟，建环境时会自动优先分到测通的节点。";
     if(r.warnings && r.warnings.length) msg += " 有 " + r.warnings.length + " 行没识别已跳过。";
-    msg += "往上到「建环境」就能建了。";
+    if(!r.reboundEnvs && !r.assignedEnvs) msg += "往上到「建环境」就能建了。";
     banner(msg, "ok");
     return refresh().then(function(){
       $("createSection").scrollIntoView({behavior:"smooth", block:"start"});

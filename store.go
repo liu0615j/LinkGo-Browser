@@ -19,7 +19,7 @@ import (
 )
 
 const AppName = "链行多开浏览器"
-const AppVersion = "0.1.5"
+const AppVersion = "0.1.9"
 
 // Fingerprint 是一个环境固定不变的指纹。建环境时生成一次，存下来，
 // 以后每次打开都用同一套，不会变来变去。
@@ -42,16 +42,23 @@ type Fingerprint struct {
 
 // Env 是一个浏览器环境：独立目录、独立登录、固定指纹、一个专属节点。
 type Env struct {
-	ID          string      `json:"id"`
-	Name        string      `json:"name"`
-	Group       string      `json:"group"`
-	Note        string      `json:"note"`
-	Direct      bool        `json:"direct"` // 用户明确选的直连环境（不用节点）
-	NodeKey     string      `json:"nodeKey"`
-	NodeName    string      `json:"nodeName"` // 分配时记下，节点被删后也能提示
-	Country     string      `json:"country"`
-	Fingerprint Fingerprint `json:"fingerprint"`
-	CreatedAt   string      `json:"createdAt"`
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Group    string `json:"group"`
+	Note     string `json:"note"`
+	Direct   bool   `json:"direct"` // 用户明确选的直连环境（不用节点）
+	NodeKey  string `json:"nodeKey"`
+	NodeName string `json:"nodeName"` // 分配时记下，节点被删后也能提示
+	// 分配时记下的节点身份（协议/服务器/端口，不含凭据）：
+	// 订阅被删后重新导入来源 ID 会变、NodeKey 对不上，靠这组
+	// 身份把环境自动对回同一个节点。旧版环境没有这组字段，
+	// 对回时退而按节点名匹配（见 rebindMissingEnvsLocked）。
+	NodeProtocol string      `json:"nodeProtocol,omitempty"`
+	NodeServer   string      `json:"nodeServer,omitempty"`
+	NodePort     int         `json:"nodePort,omitempty"`
+	Country      string      `json:"country"`
+	Fingerprint  Fingerprint `json:"fingerprint"`
+	CreatedAt    string      `json:"createdAt"`
 	// OpenedOnce 表示这个环境曾经成功打开过（可能已经登录账号）。
 	// 打开失败时：没打开过的可自动换节点重试；打开过的不擅自换，
 	// 免得登录的 IP 突然变了，只提供一键自动换按钮让用户自己决定。
@@ -248,6 +255,275 @@ func genOptions(port int) singboxgen.Options {
 		DisableRuleSets: true,
 		LogLevel:        "error",
 	}
+}
+
+// bindNode 把环境绑到一个节点，并记下节点身份供日后对回。
+func (e *Env) bindNode(n nodeEntry) {
+	e.NodeKey = n.Key
+	e.NodeName = n.Node.Name
+	e.NodeProtocol = n.Node.Protocol
+	e.NodeServer = n.Node.Server
+	e.NodePort = n.Node.Port
+}
+
+// unbindNode 清掉环境的节点绑定（含身份），直连环境用。
+func (e *Env) unbindNode() {
+	e.NodeKey = ""
+	e.NodeName = ""
+	e.NodeProtocol = ""
+	e.NodeServer = ""
+	e.NodePort = 0
+}
+
+// rebindMissingEnvsLocked 把「节点没了」的环境自动对回新导入的
+// 同一个节点，返回对上的环境数。场景：订阅被删（或来源换了
+// ID）后重新导入同一条订阅，节点还在但 NodeKey 含来源 ID 已
+// 变，旧环境会对不上。匹配规则：
+//   - 环境记有完整身份（协议+服务器+端口）：按节点名+协议+
+//     服务器+端口全对上才绑，服务器换了就不冒充原节点，
+//     保留 NodeMissing 走打开时自动换节点；
+//   - 旧版环境只有节点名：按节点名对上（同名多个时逐个分，
+//     已被别的环境占用的跳过，绝不两个环境抢同一个节点）。
+//
+// 直连环境不动；对不上的环境原样保留。调用方须持有 s.mu，
+// 且要在导入/更新成功、保存之前调用。
+func (s *store) rebindMissingEnvsLocked() int {
+	nodes := s.allNodesLocked()
+	byKey := map[string]nodeEntry{}
+	for _, n := range nodes {
+		byKey[n.Key] = n
+	}
+	used := s.usedNodeKeysLocked()
+	rebound := 0
+	for i := range s.data.Envs {
+		e := &s.data.Envs[i]
+		if e.Direct {
+			continue
+		}
+		if n, ok := byKey[e.NodeKey]; ok && e.NodeKey != "" {
+			// 节点还在：顺手补记身份（旧版环境），下次能严格对回。
+			if e.NodeProtocol == "" || e.NodeServer == "" || e.NodePort == 0 {
+				e.bindNode(n)
+			}
+			continue
+		}
+		if e.NodeName == "" {
+			continue // 没记下原节点，无从对回，保留 NodeMissing
+		}
+		strict := e.NodeProtocol != "" && e.NodeServer != "" && e.NodePort != 0
+		for _, n := range nodes {
+			if !n.Supported {
+				continue
+			}
+			if otherID, taken := used[n.Key]; taken && otherID != e.ID {
+				continue // 已被别的环境占用，不抢
+			}
+			if n.Node.Name != e.NodeName {
+				continue
+			}
+			if strict && (!strings.EqualFold(n.Node.Protocol, e.NodeProtocol) ||
+				!strings.EqualFold(n.Node.Server, e.NodeServer) ||
+				n.Node.Port != e.NodePort) {
+				continue
+			}
+			e.bindNode(n)
+			used[n.Key] = e.ID
+			rebound++
+			break
+		}
+	}
+	return rebound
+}
+
+// envPreferredCountry 推断环境原来所在的国家/地区，批量补分节点
+// 时优先分同国家的，免得登录 IP 国家突然变了。顺序：上次实测
+// 出口地区（最可信）> 分配时记下的节点国家 > 指纹时区 > 指纹
+// 语言。旧版环境可能只有指纹，靠时区/语言也能推出来（如
+// ko-KR + Asia/Seoul = 韩国）。推不出来返回空串。
+func envPreferredCountry(e Env) string {
+	if c := countryNameOfLoc(e.LastExitLoc); c != "" {
+		return c
+	}
+	if _, ok := locales[e.Country]; ok {
+		return e.Country
+	}
+	for country, li := range locales {
+		if e.Fingerprint.Timezone != "" && li.Timezone == e.Fingerprint.Timezone {
+			return country
+		}
+	}
+	for country, li := range locales {
+		if e.Fingerprint.Language != "" && li.Language == e.Fingerprint.Language {
+			return country
+		}
+	}
+	return ""
+}
+
+// assignResult 是一次批量补分的结果，面板靠它给用户说清分了
+// 几个、哪几个换了国家、还剩几个没分到。
+type assignResult struct {
+	Assigned  []assignOne `json:"assigned"`
+	Remaining int         `json:"remaining"`
+}
+
+type assignOne struct {
+	order          int    `json:"-"`
+	EnvName        string `json:"envName"`
+	NodeName       string `json:"nodeName"`
+	FromCountry    string `json:"fromCountry,omitempty"`
+	ToCountry      string `json:"toCountry,omitempty"`
+	CountryChanged bool   `json:"countryChanged,omitempty"`
+}
+
+// assignMissingEnvsLocked 给所有「节点没了」的环境批量分配新
+// 节点，只绑节点、不打开浏览器。规则：
+//   - 先给每个环境分原来国家的节点，同国家空闲节点不够时才
+//     分其他国家的，并在结果里标明换了国家；
+//   - 优先延迟测通的，未测的其次，已知测不通/刚打开失败的
+//     最后（实在没别的才分，打开时还会自动换）；
+//   - 避开已知出口 IP 与已有环境相同、同入口（server+port）
+//     的节点，实在不够时才放宽（打开时按实测出口去重兜底）；
+//   - 绝不两个环境分同一个节点，绝不直连兜底；节点不够时
+//     分到哪算哪，Remaining 报还剩几个；
+//   - 直连环境、已有节点的环境、正开着的环境不动；
+//   - 已打开过的环境语言/时区保持不变（换国家也不改指纹），
+//     没打开过的换国家时同步语言/时区。
+//
+// 调用方须持有 s.mu，保存由调用方负责（失败时还原环境绑定）。
+func (s *store) assignMissingEnvsLocked() assignResult {
+	nodes := s.allNodesLocked()
+	byKey := map[string]nodeEntry{}
+	for _, n := range nodes {
+		byKey[n.Key] = n
+	}
+	used := s.usedNodeKeysLocked()
+	// 待分配环境（保持列表顺序，结果提示与面板顺序一致）。
+	var missing []int
+	for i := range s.data.Envs {
+		e := &s.data.Envs[i]
+		if e.Direct {
+			continue
+		}
+		if _, running := s.running[e.ID]; running {
+			continue // 正开着的不动它的节点
+		}
+		if e.NodeKey != "" {
+			if _, ok := byKey[e.NodeKey]; ok {
+				continue // 已有节点，不动
+			}
+		}
+		missing = append(missing, i)
+	}
+	res := assignResult{Assigned: []assignOne{}}
+	if len(missing) == 0 {
+		return res
+	}
+	// 空闲可用节点，按延迟优先级排序（测通低延迟在前，死节点最后）。
+	var free []nodeEntry
+	for _, n := range nodes {
+		if !n.Supported {
+			continue
+		}
+		if _, taken := used[n.Key]; taken {
+			continue
+		}
+		free = append(free, n)
+	}
+	now := time.Now()
+	sortNodesForAssignAt(free, s.data.Delays, s.failedNodes, now)
+	// 已知出口/入口避让集合：已有环境（含运行中）的出口与入口。
+	avoidExits := s.boundExitIPsLocked("", now)
+	usedEndpoints := map[string]bool{}
+	for _, e := range s.data.Envs {
+		if e.Direct {
+			continue
+		}
+		if n, ok := byKey[e.NodeKey]; ok {
+			usedEndpoints[nodeEndpointKey(n.Node)] = true
+		}
+	}
+	taken := map[string]bool{} // 本次已分出去的节点 key
+	conflict := func(n nodeEntry) bool {
+		if usedEndpoints[nodeEndpointKey(n.Node)] {
+			return true
+		}
+		if exit := s.knownNodeExitLocked(n.Key, now); exit != "" && avoidExits[exit] {
+			return true
+		}
+		return false
+	}
+	// 分档依次分配，保证同国家需求先被满足，不被先处理的环境
+	// 把别国节点抢走：同国家好节点 > 同国家冲突节点 > 其他
+	// 国家好节点 > 其他国家冲突节点 > 已知死节点（同国家优先）。
+	// rank>=2 表示延迟测不通或刚打开失败过。
+	type tier struct {
+		sameCountry bool
+		maxRank     int // 允许的最大 nodeRank（含）
+		allowClash  bool
+	}
+	tiers := []tier{
+		{true, 1, false},
+		{true, 1, true},
+		{false, 1, false},
+		{false, 1, true},
+		{true, 3, true},
+		{false, 3, true},
+	}
+	done := map[int]bool{}
+	for _, tr := range tiers {
+		for _, idx := range missing {
+			if done[idx] {
+				continue
+			}
+			e := &s.data.Envs[idx]
+			want := envPreferredCountry(*e)
+			for _, n := range free {
+				if taken[n.Key] {
+					continue
+				}
+				same := want != "" && n.Country == want
+				if same != tr.sameCountry {
+					continue
+				}
+				if rank, _ := nodeRank(n, s.data.Delays, s.failedNodes, now); rank > tr.maxRank {
+					continue
+				}
+				if !tr.allowClash && conflict(n) {
+					continue
+				}
+				// 分到这个节点。
+				e.bindNode(n)
+				changed := want != "" && n.Country != "" && n.Country != want
+				if n.Country != e.Country {
+					e.Country = n.Country
+					if !e.OpenedOnce {
+						// 没打开过的同步语言/时区；打开过的保持
+						// 原指纹不动，免得登录状态对不上。
+						applyLocaleToFingerprint(&e.Fingerprint, n.Country)
+					}
+				}
+				taken[n.Key] = true
+				usedEndpoints[nodeEndpointKey(n.Node)] = true
+				if exit := s.knownNodeExitLocked(n.Key, now); exit != "" {
+					avoidExits[exit] = true
+				}
+				done[idx] = true
+				res.Assigned = append(res.Assigned, assignOne{
+					order: idx, EnvName: e.Name, NodeName: n.Node.Name,
+					FromCountry: want, ToCountry: n.Country,
+					CountryChanged: changed,
+				})
+				break
+			}
+		}
+	}
+	// 结果按环境列表顺序排，提示里顺序与面板一致。
+	sort.SliceStable(res.Assigned, func(i, j int) bool {
+		return res.Assigned[i].order < res.Assigned[j].order
+	})
+	res.Remaining = len(missing) - len(res.Assigned)
+	return res
 }
 
 // usedNodeKeys 返回已被环境占用的节点 key 集合。
