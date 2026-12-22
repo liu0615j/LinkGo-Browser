@@ -1,0 +1,490 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>链行多开浏览器</title>
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="icon" type="image/png" href="/icon.png">
+<style>
+  * { box-sizing: border-box; }
+  body { margin:0; font-family:"Microsoft YaHei","PingFang SC",sans-serif; background:#f5f6f8; color:#222; }
+  header { background:#fff; border-bottom:1px solid #e3e6ea; padding:14px 20px; display:flex; align-items:center; gap:14px; flex-wrap:wrap; position:sticky; top:0; z-index:5; }
+  header h1 { font-size:20px; margin:0; }
+  header .logo { width:38px; height:38px; flex:none; }
+  .ver { color:#888; font-size:13px; }
+  .spacer { flex:1; }
+  .open-count { font-size:14px; background:#eef4ff; color:#1a56db; padding:6px 12px; border-radius:999px; }
+  .open-count.warn { background:#fff4e0; color:#b25e00; }
+  main { max-width:1080px; margin:18px auto; padding:0 14px 60px; }
+  section { background:#fff; border:1px solid #e3e6ea; border-radius:12px; padding:18px; margin-bottom:16px; }
+  section h2 { margin:0 0 6px; font-size:17px; }
+  .hint { color:#666; font-size:13px; line-height:1.6; margin:4px 0 12px; }
+  textarea { width:100%; min-height:74px; padding:10px; border:1px solid #ccd2da; border-radius:8px; font-size:14px; }
+  input[type=text], input[type=number], select { padding:9px 10px; border:1px solid #ccd2da; border-radius:8px; font-size:14px; }
+  button { padding:9px 16px; border:1px solid #ccd2da; background:#fff; border-radius:8px; font-size:14px; cursor:pointer; }
+  button:hover { background:#f0f3f7; }
+  button.primary { background:#1a56db; border-color:#1a56db; color:#fff; }
+  button.primary:hover { background:#1749b8; }
+  button.danger { color:#c81e1e; }
+  button:disabled { opacity:.5; cursor:default; }
+  .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-top:10px; }
+  .banner { border-radius:10px; padding:12px 16px; margin-bottom:16px; font-size:14px; line-height:1.6; display:none; position:sticky; top:70px; z-index:6; box-shadow:0 2px 10px rgba(0,0,0,.08); }
+  .banner button { margin-left:10px; }
+  .banner.info { background:#eef4ff; color:#1749b8; display:block; }
+  .banner.error { background:#fdecec; color:#9b1c1c; display:block; }
+  .banner.ok { background:#e9f9ee; color:#166534; display:block; }
+  table { width:100%; border-collapse:collapse; font-size:14px; }
+  th, td { text-align:left; padding:8px 6px; border-bottom:1px solid #eef0f3; vertical-align:middle; }
+  th { color:#666; font-weight:normal; font-size:13px; }
+  .delay { font-weight:bold; white-space:nowrap; }
+  .delay.fast { color:#159947; } .delay.mid { color:#e07b00; } .delay.slow { color:#d92d20; } .delay.none { color:#999; font-weight:normal; }
+  .badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:12px; background:#eef0f3; color:#444; }
+  .badge.direct { background:#fff4e0; color:#b25e00; }
+  .badge.missing { background:#fdecec; color:#9b1c1c; }
+  .badge.running { background:#e9f9ee; color:#166534; }
+  .small { color:#888; font-size:12px; }
+  .src-head { display:flex; align-items:center; gap:10px; margin:14px 0 4px; flex-wrap:wrap; cursor:pointer; padding:10px 12px; border:1px solid #e3e6ea; border-radius:10px; background:#fafbfc; }
+  .src-head:hover { background:#f0f3f7; }
+  .src-arrow { color:#888; font-size:13px; width:16px; text-align:center; }
+  .src-head b { font-size:15px; }
+  .modal-bg { display:none; position:fixed; inset:0; background:rgba(0,0,0,.35); z-index:20; align-items:center; justify-content:center; }
+  .modal { background:#fff; border-radius:12px; padding:20px; width:min(460px,92vw); }
+  .modal h3 { margin:0 0 12px; }
+  .modal label { display:block; font-size:13px; color:#555; margin:10px 0 4px; }
+  .modal input, .modal select { width:100%; }
+  .env-actions button { padding:6px 12px; font-size:13px; }
+  label.check { display:flex; gap:6px; align-items:center; font-size:14px; }
+  .table-wrap { overflow-x:auto; }
+  td { word-break:break-word; }
+  .env-actions { min-width:148px; }
+  .env-actions button { margin:2px 0; }
+  .no-node { background:#fff4e0; color:#7a4a00; border-radius:10px; padding:12px 14px; margin-top:12px; font-size:14px; line-height:1.6; display:none; }
+  .no-node button { margin-left:10px; }
+  @media (max-width:760px) {
+    header { padding:10px 12px; gap:8px; }
+    header h1 { font-size:17px; }
+    main { padding:0 8px 40px; margin-top:10px; }
+    section { padding:13px; }
+    table { font-size:13px; }
+    th, td { padding:7px 4px; }
+    button { padding:8px 12px; }
+    .env-actions { min-width:128px; }
+    .banner { top:58px; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <img class="logo" src="/icon.png" alt="">
+  <h1>链行多开浏览器</h1>
+  <span class="ver" id="version"></span>
+  <span class="spacer"></span>
+  <span class="open-count" id="openCount">已打开 0 个环境</span>
+  <button id="quitBtn">退出软件</button>
+</header>
+<main>
+  <div class="banner" id="banner"></div>
+
+  <section id="createSection">
+    <h2>建环境</h2>
+    <p class="hint">环境数量<b>不限量、免费</b>，一次最多建 200 个。每个环境独立登录、独立指纹、自动分一个<b>不同的节点</b>；节点不够会提醒你，不会悄悄共用。</p>
+    <div class="row">
+      <label>建几个 <input type="number" id="createCount" value="5" min="1" max="200" style="width:90px"></label>
+      <label>分组名（可不填） <input type="text" id="createGroup" placeholder="比如：工作" style="width:140px"></label>
+      <label class="check"><input type="checkbox" id="createDirect"> 直连环境（不用节点，用本机 IP）</label>
+      <button class="primary" id="createBtn">建环境</button>
+    </div>
+    <p class="hint" id="freeNodeHint"></p>
+    <div class="no-node" id="noNodeHint">还没有可用节点，先导入节点才能建带节点的环境（直连环境不用节点）。<button class="primary" id="goImportBtn">去导入节点</button></div>
+  </section>
+
+  <section id="envSection">
+    <h2>环境列表</h2>
+    <p class="hint">点「打开」会先检查节点通不通并实测出口 IP，通了、且出口 IP 和已打开的环境不一样才打开浏览器；节点连不通或出口 IP 重复时会自动换一个（以前打开过的环境不会擅自换，会给你一键自动换按钮）；实在没有合适的就拦下，<b>不会用你家 IP 裸着打开，也不会两个环境用同一个 IP</b>。打开后页面上会写出口 IP 和地区。同时开太多会占内存、电脑变卡，建议一次开 10 个以内。</p>
+    <div class="row">
+      <input type="text" id="search" placeholder="搜索环境名 / 分组 / 备注" style="flex:1;min-width:160px">
+      <button id="exportBtn">导出备份</button>
+      <button id="importBackupBtn">恢复备份</button>
+      <input type="file" id="backupFile" accept=".zip" style="display:none">
+    </div>
+    <p class="hint">备份含每个环境的登录状态，<b>谁拿到备份谁就能登你的账号，千万别发给别人</b>。备份不含订阅链接。</p>
+    <div id="envs"></div>
+  </section>
+
+  <section id="importSection">
+    <h2>导入节点</h2>
+    <p class="hint">软件里不带节点。把你的<b>订阅链接</b>，或节点链接（ss / vmess / vless / trojan / hy2 / tuic / anytls / socks / http，每行一个）粘贴到下面。导入后输入框会自动清空，链接不会显示出来。订阅列表默认收起，点一行展开看节点。</p>
+    <textarea id="importText" placeholder="在这里粘贴订阅链接或节点链接"></textarea>
+    <div class="row">
+      <button class="primary" id="importBtn">导入</button>
+      <button id="delayBtn">测全部节点延迟</button>
+      <span class="small">导入后会自动在后台测延迟。hy2/tuic 这类 UDP 节点测延迟测不准，会跳过，打开环境时自动真测。</span>
+    </div>
+    <div id="sources"></div>
+  </section>
+
+  <section>
+    <h2>说明</h2>
+    <p class="hint">
+      免费软件，数据只存在这台电脑上，没有账号、没有服务器。指纹是软件层面改的，深度拼不过改浏览器内核的大厂，强风控网站不保证能过。
+      公开免费节点的 IP 很多人共用、可能已被标记，重要账号请用自己的节点。关闭这个面板页不会退出软件，要退出点右上角「退出软件」（会同时关闭已打开的环境窗口）。
+    </p>
+  </section>
+</main>
+
+<div class="modal-bg" id="modalBg">
+  <div class="modal">
+    <h3 id="modalTitle"></h3>
+    <div id="modalBody"></div>
+    <div class="row" style="justify-content:flex-end">
+      <button id="modalCancel">取消</button>
+      <button class="primary" id="modalOk">保存</button>
+    </div>
+  </div>
+</div>
+
+<script>
+"use strict";
+var state = null;
+var expandedSources = {}; // 哪些订阅展开了节点列表（默认全收起，刷新后保持）
+var busyOpen = false;     // 正在打开环境，防重复点
+function $(id){ return document.getElementById(id); }
+function esc(s){ return String(s==null?"":s).replace(/[&<>"']/g, function(c){ return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]; }); }
+// banner 不再把页面滚回顶部（那是 tai 说的页面向上跑），
+// 靠 sticky 定位在当前滚动位置也能看见。
+function banner(msg, kind){
+  var b = $("banner");
+  b.textContent = msg; b.className = "banner " + (kind || "info");
+}
+function bannerAction(msg, kind, btnText, onClick){
+  var b = $("banner");
+  b.textContent = msg; b.className = "banner " + (kind || "info");
+  var btn = document.createElement("button");
+  btn.className = "primary"; btn.textContent = btnText;
+  btn.onclick = function(){ btn.disabled = true; onClick(); };
+  b.appendChild(btn);
+}
+function api(path, body){
+  return fetch(path, {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body||{})})
+    .then(function(r){ return r.json().then(function(j){
+      if(!r.ok){ var e = new Error(j.error || "出错了"); e.code = j.code || ""; throw e; }
+      return j;
+    }); });
+}
+function delayHTML(d){
+  if(!d) return '<span class="delay none">未测</span>';
+  if(d.state === "ok"){
+    var cls = d.ms <= 300 ? "fast" : (d.ms <= 800 ? "mid" : "slow");
+    return '<span class="delay ' + cls + '">' + d.ms + ' ms</span>';
+  }
+  return '<span class="delay none">连不上</span>';
+}
+function refresh(){
+  var y = window.scrollY;
+  return fetch("/api/state").then(function(r){ return r.json(); }).then(function(s){
+    state = s; render();
+    window.scrollTo(0, y); // 刷新后停在原来的位置，不跳回顶部
+  }).catch(function(){ banner("连不上面板了，软件可能已退出。重新双击打开软件。", "error"); });
+}
+function render(){
+  $("version").textContent = "版本 " + state.version + " · 免费不限量";
+  var oc = $("openCount");
+  oc.textContent = "已打开 " + state.openCount + " 个环境" + (state.openCount >= 10 ? "（开得有点多，可能卡）" : "");
+  oc.className = "open-count" + (state.openCount >= 10 ? " warn" : "");
+  if(!state.browser.found){
+    banner("没找到 Chrome 或 Edge 浏览器。先装一个 Chrome 或 Edge，再回来打开环境。", "error");
+  }
+  // 节点区
+  var free = state.nodes.filter(function(n){ return n.supported && !n.usedBy; }).length;
+  $("freeNodeHint").textContent = free > 0
+    ? "现在有 " + free + " 个没被占用的可用节点，最多能再建 " + free + " 个带节点的环境。"
+    : "";
+  $("noNodeHint").style.display = free > 0 ? "none" : "block";
+  var html = "";
+  if(!state.sources.length){
+    html = '<p class="hint">还没有导入节点。</p>';
+  }
+  state.sources.forEach(function(src){
+    var expanded = !!expandedSources[src.id];
+    html += '<div class="src-head" data-toggle-src="' + src.id + '" title="点一下' + (expanded ? "收起" : "展开") + '节点">' +
+      '<span class="src-arrow">' + (expanded ? "▼" : "▶") + '</span><b>' + esc(src.label) + '</b>' +
+      (src.kind === "subscription" ? '<span class="badge">订阅</span>' : '') +
+      '<span class="small">' + src.supportedCount + " / " + src.nodeCount + ' 个可用</span>' +
+      '<span class="small">' + (expanded ? "点一下收起" : "点一下展开看节点") + '</span>' +
+      '<span class="spacer" style="flex:1"></span>' +
+      '<button data-act="delay-src" data-id="' + src.id + '">测延迟</button>' +
+      '<button class="danger" data-act="del-src" data-id="' + src.id + '">删除这条</button></div>';
+    if(!expanded) return; // 默认收起：100 个节点不摊开，面板不拉长
+    html += '<div class="table-wrap"><table><tr><th>节点</th><th>协议</th><th>国家（按名字猜）</th><th>延迟</th><th>状态</th><th></th></tr>';
+    state.nodes.filter(function(n){ return n.sourceId === src.id; }).forEach(function(n){
+      html += "<tr><td>" + esc(n.name) + ' <span class="small">' + esc(n.server) + "</span></td>" +
+        "<td>" + esc(n.protocol) + "</td><td>" + esc(n.country || "未知") + "</td>" +
+        "<td>" + delayHTML(n.delay) + "</td>" +
+        "<td>" + (n.supported
+            ? (n.usedBy ? '<span class="badge">已分给 ' + esc(n.usedBy) + "</span>" : '<span class="badge running">空闲</span>')
+            : '<span class="badge missing">不支持</span> <span class="small">' + esc(n.skipReason||"") + "</span>") + "</td>" +
+        '<td><button class="danger" data-act="del-node" data-id="' + n.key + '" data-name="' + esc(n.name) + '">删</button></td></tr>';
+    });
+    html += "</table></div>";
+  });
+  $("sources").innerHTML = html;
+  // 环境区
+  var q = $("search").value.trim().toLowerCase();
+  var envs = state.envs.filter(function(e){
+    if(!q) return true;
+    return (e.name + " " + e.group + " " + e.note).toLowerCase().indexOf(q) >= 0;
+  });
+  if(!state.envs.length){
+    $("envs").innerHTML = '<p class="hint">还没有环境，先在上面「建环境」建几个。</p>';
+    return;
+  }
+  var eh = '<div class="table-wrap"><table><tr><th>环境</th><th>节点</th><th>指纹</th><th>状态</th><th>操作</th></tr>';
+  envs.forEach(function(e){
+    var fp = e.fingerprint;
+    var nodeCell = e.direct
+      ? '<span class="badge direct">直连（本机 IP）</span>'
+      : (e.nodeMissing
+          ? '<span class="badge missing">节点没了，要重新分配</span>'
+          : esc(e.nodeName) + (e.country ? ' <span class="small">' + esc(e.country) + "</span>" : ""));
+    var status = e.running
+      ? '<span class="badge running">已打开</span>' + (e.exitIp ? '<div class="small">出口 IP ' + esc(e.exitIp) + (e.exitLoc ? "（" + esc((e.exitCountry ? e.exitCountry + " " : "") + e.exitLoc) + "）" : "") + "</div>" : "") +
+        (e.duplicateExit ? '<div class="small" style="color:#c0392b;font-weight:bold">⚠ 出口 IP 和别的已打开环境一样！关掉这个环境，再点「自动换可用节点」打开</div>' : "")
+      : '<span class="small">未打开</span>';
+    eh += "<tr><td><b>" + esc(e.name) + "</b>" +
+      (e.group ? ' <span class="badge">' + esc(e.group) + "</span>" : "") +
+      (e.note ? '<div class="small">' + esc(e.note) + "</div>" : "") + "</td>" +
+      "<td>" + nodeCell + "</td>" +
+      '<td class="small">' + esc(fp.language) + " · " + esc(fp.timezone) + "<br>" + fp.screenW + "×" + fp.screenH + "</td>" +
+      "<td>" + status + "</td>" +
+      '<td class="env-actions">' +
+      (e.running
+        ? '<button data-act="close-env" data-id="' + e.id + '">关闭</button> '
+        : '<button class="primary" data-act="open-env" data-id="' + e.id + '">打开</button> ') +
+      (!e.running && !e.direct && e.openedOnce
+        ? '<button data-act="auto-swap-env" data-id="' + e.id + '">自动换可用节点</button> ' : "") +
+      '<button data-act="edit-env" data-id="' + e.id + '">改名/备注</button> ' +
+      '<button data-act="assign-env" data-id="' + e.id + '">换节点</button> ' +
+      '<button class="danger" data-act="del-env" data-id="' + e.id + '" data-name="' + esc(e.name) + '">删除</button>' +
+      "</td></tr>";
+  });
+  eh += "</table></div>";
+  if(!envs.length) eh = '<p class="hint">没有符合搜索的环境。</p>';
+  $("envs").innerHTML = eh;
+}
+
+// 弹窗
+var modalOkHandler = null;
+function openModal(title, bodyHTML, onOk){
+  $("modalTitle").textContent = title;
+  $("modalBody").innerHTML = bodyHTML;
+  $("modalBg").style.display = "flex";
+  modalOkHandler = onOk;
+}
+function closeModal(){ $("modalBg").style.display = "none"; modalOkHandler = null; }
+$("modalCancel").onclick = closeModal;
+$("modalOk").onclick = function(){
+  if(!modalOkHandler) return;
+  var btn = $("modalOk"); btn.disabled = true;
+  Promise.resolve(modalOkHandler()).then(function(){ btn.disabled = false; },
+    function(){ btn.disabled = false; });
+};
+
+function findEnv(id){ return state.envs.filter(function(e){ return e.id === id; })[0]; }
+
+function openEnv(id, autoSwap){
+  if(busyOpen) return;
+  if(state.openCount >= 10 && !confirm("已经打开 " + state.openCount + " 个环境了，再开电脑可能变卡。还要打开吗？")) return;
+  busyOpen = true;
+  document.querySelectorAll('button[data-act="open-env"],button[data-act="auto-swap-env"]').forEach(function(b){
+    b.disabled = true;
+    if(b.getAttribute("data-id") === id) b.textContent = autoSwap ? "自动找可用节点中…" : "检查节点中，通了才打开…";
+  });
+  banner(autoSwap ? "正在自动找一个能通、出口 IP 不重复的节点，稍等…" : "正在检查节点和出口 IP，通了且不重复才打开浏览器；连不通或 IP 重复会自动换一个…", "info");
+  api("/api/envs/open", {id:id, autoSwap:!!autoSwap}).then(function(r){
+    banner(r.notice || (r.direct ? "直连环境已打开（用的是本机 IP）。" :
+      "环境已打开，出口 IP " + r.exitIp + "，确认走的是节点。"), "ok");
+    return refresh();
+  }).catch(function(e){
+    if(e.code === "node_dead_used_env" || e.code === "exit_ip_duplicate_used_env"){
+      bannerAction(e.message, "error", "自动换一个可用节点", function(){ openEnv(id, true); });
+    } else {
+      banner(e.message, "error");
+    }
+    return refresh();
+  }).then(function(){ busyOpen = false; });
+}
+
+document.addEventListener("click", function(ev){
+  var btn = ev.target.closest("button[data-act]");
+  if(!btn){
+    var head = ev.target.closest("[data-toggle-src]");
+    if(head){
+      var sid = head.getAttribute("data-toggle-src");
+      expandedSources[sid] = !expandedSources[sid];
+      var y = window.scrollY; render(); window.scrollTo(0, y);
+    }
+    return;
+  }
+  var act = btn.getAttribute("data-act"), id = btn.getAttribute("data-id");
+  if(act === "del-src"){
+    if(!confirm("删除这条订阅/导入？它带来的节点会一起删掉，已经分到这些节点的环境要重新分配节点。")) return;
+    btn.disabled = true;
+    api("/api/sources/delete", {id:id}).then(refresh).catch(function(e){ banner(e.message, "error"); });
+  } else if(act === "del-node"){
+    if(!confirm("删除节点「" + btn.getAttribute("data-name") + "」？")) return;
+    api("/api/nodes/delete", {key:id}).then(refresh).catch(function(e){ banner(e.message, "error"); });
+  } else if(act === "delay-src"){
+    btn.disabled = true; btn.textContent = "测速中…";
+    api("/api/delay", {sourceId:id}).then(function(r){
+      banner("测完：" + r.tested + " 个节点，" + r.reachable + " 个连得上。", "ok"); return refresh();
+    }).catch(function(e){ banner(e.message, "error"); refresh(); });
+  } else if(act === "open-env"){
+    openEnv(id, false);
+  } else if(act === "auto-swap-env"){
+    if(confirm("自动换一个能通的节点并打开？这个环境的出口 IP 会变，登录状态保留。")) openEnv(id, true);
+  } else if(act === "close-env"){
+    btn.disabled = true; btn.textContent = "关闭中…";
+    api("/api/envs/close", {id:id}).then(function(){ setTimeout(refresh, 600); })
+      .catch(function(e){ banner(e.message, "error"); refresh(); });
+  } else if(act === "del-env"){
+    if(!confirm("删除环境「" + btn.getAttribute("data-name") + "」？这个环境的登录状态会一起删掉，找不回来。")) return;
+    btn.disabled = true; btn.textContent = "删除中…";
+    api("/api/envs/delete", {id:id}).then(function(){ banner("环境已删除。", "ok"); return refresh(); })
+      .catch(function(e){ banner(e.message, "error"); });
+  } else if(act === "edit-env"){
+    var e = findEnv(id); if(!e) return;
+    openModal("改名 / 分组 / 备注",
+      '<label>名字</label><input type="text" id="mName" value="' + esc(e.name) + '">' +
+      '<label>分组</label><input type="text" id="mGroup" value="' + esc(e.group) + '" placeholder="比如：工作">' +
+      '<label>备注</label><input type="text" id="mNote" value="' + esc(e.note) + '" placeholder="比如：登的是哪个账号">',
+      function(){
+        return api("/api/envs/update", {id:id, name:$("mName").value, group:$("mGroup").value, note:$("mNote").value})
+          .then(function(){ closeModal(); return refresh(); })
+          .catch(function(err){ banner(err.message, "error"); });
+      });
+  } else if(act === "assign-env"){
+    var env = findEnv(id); if(!env) return;
+    var opts = '<option value="__direct__"' + (env.direct ? " selected" : "") + '>直连（不用节点，用本机 IP）</option>';
+    state.nodes.forEach(function(n){
+      if(!n.supported) return;
+      var taken = n.usedBy && n.key !== env.nodeKey;
+      opts += '<option value="' + n.key + '"' + (n.key === env.nodeKey ? " selected" : "") + (taken ? " disabled" : "") + ">" +
+        esc(n.name) + (n.country ? "（" + esc(n.country) + "）" : "") + (taken ? "（已被 " + esc(n.usedBy) + " 占用）" : "") + "</option>";
+    });
+    openModal("给「" + env.name + "」换节点",
+      '<label>选一个没被占用的节点</label><select id="mNode">' + opts + "</select>" +
+      '<p class="hint">没打开过的环境换到不同国家时语言和时区会自动跟着改；打开过的不改。节点连不通也可以用「自动换可用节点」不用自己挑。</p>',
+      function(){
+        var v = $("mNode").value;
+        var body = v === "__direct__" ? {id:id, direct:true} : {id:id, nodeKey:v};
+        return api("/api/envs/assign", body).then(function(){ closeModal(); banner("节点已换好。", "ok"); return refresh(); })
+          .catch(function(err){ banner(err.message, "error"); });
+      });
+  }
+});
+
+$("importBtn").onclick = function(){
+  var text = $("importText").value;
+  $("importText").value = ""; // 先清空，不让链接留在屏幕上
+  if(!text.trim()){ banner("先把订阅链接或节点链接粘贴进来。", "error"); return; }
+  var btn = $("importBtn"); btn.disabled = true; btn.textContent = "导入中…";
+  api("/api/import", {content:text}).then(function(r){
+    expandedSources = {}; // 导入后收起节点列表，只显示一行
+    var msg = (r.refreshed ? "这条订阅已刷新" : "导入成功") + "，这次 " + r.nodeCount +
+      " 个节点，现在共有 " + r.totalSupported + " 个可用节点。";
+    if(r.autoDelay) msg += "正在后台测延迟，建环境时会自动优先分到测通的节点。";
+    if(r.warnings && r.warnings.length) msg += " 有 " + r.warnings.length + " 行没识别已跳过。";
+    msg += "往上到「建环境」就能建了。";
+    banner(msg, "ok");
+    return refresh().then(function(){
+      $("createSection").scrollIntoView({behavior:"smooth", block:"start"});
+    });
+  }).catch(function(e){ banner(e.message, e.code === "already_imported" ? "info" : "error"); })
+    .then(function(){ btn.disabled = false; btn.textContent = "导入"; });
+};
+$("delayBtn").onclick = function(){
+  var btn = $("delayBtn"); btn.disabled = true; btn.textContent = "测速中…";
+  api("/api/delay", {}).then(function(r){
+    banner("测完：" + r.tested + " 个节点，" + r.reachable + " 个连得上。绿色最快，红色最慢。" +
+      (r.udpSkipped ? "另有 " + r.udpSkipped + " 个 UDP 节点测延迟测不准已跳过，打开时自动真测。" : ""), "ok"); return refresh();
+  }).catch(function(e){ banner(e.message, "error"); })
+    .then(function(){ btn.disabled = false; btn.textContent = "测全部节点延迟"; });
+};
+$("createBtn").onclick = function(){
+  var btn = $("createBtn");
+  if(btn.disabled) return;
+  var count = parseInt($("createCount").value, 10) || 0;
+  var freeNow = state ? state.nodes.filter(function(n){ return n.supported && !n.usedBy; }).length : 0;
+  if(!$("createDirect").checked && freeNow === 0){
+    banner("还没有可用节点，先导入节点才能建带节点的环境。", "error");
+    $("importSection").scrollIntoView({behavior:"smooth", block:"start"});
+    return;
+  }
+  btn.disabled = true; btn.textContent = "建环境中…";
+  api("/api/envs/create", {count:count, group:$("createGroup").value, direct:$("createDirect").checked})
+    .then(function(r){
+      return refresh().then(function(){
+        banner("已建好 " + r.created + " 个环境，就在下面，点「打开」就能用。", "ok");
+        $("envSection").scrollIntoView({behavior:"smooth", block:"start"});
+      });
+    })
+    .catch(function(e){ banner(e.message, "error"); })
+    .then(function(){ btn.disabled = false; btn.textContent = "建环境"; });
+};
+$("goImportBtn").onclick = function(){
+  $("importSection").scrollIntoView({behavior:"smooth", block:"start"});
+  setTimeout(function(){ $("importText").focus(); }, 400);
+};
+$("search").addEventListener("input", render);
+$("exportBtn").onclick = function(){
+  if(!confirm("导出备份？备份含登录状态，谁拿到谁就能登你的账号，千万别发给别人。")) return;
+  fetch("/api/backup/export").then(function(r){
+    if(!r.ok) return r.json().then(function(j){ throw new Error(j.error || "导出失败"); });
+    return r.blob();
+  }).then(function(blob){
+    var a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "linkgo-browser-backup.zip";
+    a.click();
+    banner("备份已导出，存到安全的地方，别发给别人。", "ok");
+  }).catch(function(e){ banner(e.message, "error"); });
+};
+$("importBackupBtn").onclick = function(){ $("backupFile").click(); };
+$("backupFile").addEventListener("change", function(){
+  var f = $("backupFile").files[0];
+  $("backupFile").value = "";
+  if(!f) return;
+  if(!confirm("恢复这个备份？里面的环境会加到现有环境后面，不会删现有环境。")) return;
+  var fd = new FormData(); fd.append("file", f);
+  fetch("/api/backup/import", {method:"POST", body:fd}).then(function(r){
+    return r.json().then(function(j){ if(!r.ok) throw new Error(j.error || "恢复失败"); return j; });
+  }).then(function(r){
+    banner("恢复了 " + r.restored + " 个环境" + (r.needAssign ? "，其中 " + r.needAssign + " 个要重新分配节点（点「换节点」）。" : "。"), "ok");
+    return refresh();
+  }).catch(function(e){ banner(e.message, "error"); });
+});
+$("quitBtn").onclick = function(){
+  if(!confirm("退出软件？已打开的环境窗口会一起关闭。")) return;
+  api("/api/quit", {}).then(function(){
+    document.body.innerHTML = '<div style="padding:60px;text-align:center;font-size:18px">软件已退出，这个页面可以关掉了。</div>';
+  }).catch(function(){ banner("退出失败，直接关掉这个页面即可。", "error"); });
+};
+
+// 旧版/重复打开提示
+(function(){
+  var q = new URLSearchParams(location.search);
+  if(q.get("notice") === "running"){
+    if(q.get("new") && q.get("new") !== q.get("v")){
+      banner("旧版 " + (q.get("v") || "") + " 还在运行，这是旧版面板。双击新版 " + q.get("new") +
+        " 会弹出确认框，点「是」就能关旧版开新版；也可以先点右上角「退出软件」，再双击新版。", "info");
+    } else {
+      banner("软件已经在运行了，这是正在运行的版本 " + (q.get("v") || "") + "。", "info");
+    }
+  }
+})();
+refresh();
+setInterval(refresh, 8000);
+</script>
+</body>
+</html>
