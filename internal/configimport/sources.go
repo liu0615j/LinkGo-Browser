@@ -1,0 +1,89 @@
+package configimport
+
+import (
+	"fmt"
+	"net/url"
+	"strings"
+)
+
+// StoredSource 是一条已导入来源（一个订阅链接或一次手动粘贴导入）。
+// 删除订阅以条为单位：删掉一条，它带来的节点一并移除，其他条不受影响。
+// Profile 里含订阅 URL 与节点凭据，只存本机、绝不进日志/状态接口。
+type StoredSource struct {
+	ID      string   `json:"id"`
+	Profile *Profile `json:"profile"`
+}
+
+// SourceKind 来源类别：subscription（订阅链接）/ manual（手动粘贴）。
+func SourceKind(p *Profile) string {
+	if p != nil && strings.TrimSpace(p.SourceURL) != "" {
+		return "subscription"
+	}
+	return "manual"
+}
+
+// SourceLabel 脱敏标识：订阅只显示域名（绝不显示完整链接/token），
+// 手动导入显示配置名（默认名时显示「手动导入」）。
+func SourceLabel(p *Profile) string {
+	if p == nil {
+		return "手动导入"
+	}
+	if strings.TrimSpace(p.SourceURL) != "" {
+		if u, err := url.Parse(p.SourceURL); err == nil && u.Hostname() != "" {
+			return u.Hostname()
+		}
+		if strings.TrimSpace(p.Name) != "" {
+			return p.Name
+		}
+		return "订阅"
+	}
+	name := strings.TrimSpace(p.Name)
+	if name == "" || name == "导入的配置" {
+		return "手动导入"
+	}
+	return name
+}
+
+// UpsertSource 把新导入的一条并入来源列表：同一订阅链接重复导入
+// 视为刷新该订阅（替换内容、保留原 ID，不新增一条、不重复节点）；
+// 手动粘贴每次新增一条。newID 只在新增时调用。
+func UpsertSource(sources []StoredSource, profile *Profile, newID func() string) []StoredSource {
+	if profile != nil && strings.TrimSpace(profile.SourceURL) != "" {
+		for i, s := range sources {
+			if s.Profile != nil && s.Profile.SourceURL == profile.SourceURL {
+				sources[i].Profile = profile
+				return sources
+			}
+		}
+	}
+	return append(sources, StoredSource{ID: newID(), Profile: profile})
+}
+
+// MergeSources 把多条来源合成一个 Profile 供生成配置/展示节点用。
+// 无来源返回 nil；只有一条时原样返回该条（名称/来源不变）。
+func MergeSources(sources []StoredSource) *Profile {
+	var valid []StoredSource
+	for _, s := range sources {
+		if s.Profile != nil {
+			valid = append(valid, s)
+		}
+	}
+	if len(valid) == 0 {
+		return nil
+	}
+	if len(valid) == 1 {
+		return valid[0].Profile
+	}
+	merged := &Profile{
+		Name:           fmt.Sprintf("%d 个订阅/配置", len(valid)),
+		Source:         SourceType("multiple"),
+		DetectedFormat: SourceType("multiple"),
+	}
+	for _, s := range valid {
+		merged.Nodes = append(merged.Nodes, s.Profile.Nodes...)
+		merged.Warnings = append(merged.Warnings, s.Profile.Warnings...)
+		merged.GroupCount += s.Profile.GroupCount
+		merged.RuleCount += s.Profile.RuleCount
+	}
+	return merged
+}
