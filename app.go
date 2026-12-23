@@ -32,11 +32,18 @@ type app struct {
 	autoDelayOff bool // 测试可关掉导入后后台测延迟
 	// updatingSources 记正在一键更新的订阅 ID，防重复点击并发拉取
 	// （面板按钮也会禁用，这里是后端兜底）。
-	updatingMu        sync.Mutex
-	updatingSources   map[string]bool
-	maxOpenAttempts   int
-	openTotalTimeout  time.Duration
-	perAttemptTimeout time.Duration
+	updatingMu      sync.Mutex
+	updatingSources map[string]bool
+	// exitTesting 记「测全部节点出口」是否正在跑，防重复点击
+	// 并发真连一堆节点（面板按钮也会禁用，这里是后端兜底）。
+	exitTestMu           sync.Mutex
+	exitTesting          bool
+	exitTestConcurrency  int           // 测试可调小；<=0 默认 4
+	exitTestTimeout      time.Duration // 单节点真测超时；<=0 默认 8s
+	exitTestTotalTimeout time.Duration // 整批总上限；<=0 默认 180s
+	maxOpenAttempts      int
+	openTotalTimeout     time.Duration
+	perAttemptTimeout    time.Duration
 }
 
 func (a *app) browser() (string, string) {
@@ -76,6 +83,7 @@ func (a *app) routes() http.Handler {
 	mux.HandleFunc("/api/sources/delete", a.handleDeleteSource)
 	mux.HandleFunc("/api/nodes/delete", a.handleDeleteNode)
 	mux.HandleFunc("/api/delay", a.handleDelay)
+	mux.HandleFunc("/api/nodes/exits", a.handleMeasureExits)
 	mux.HandleFunc("/api/envs/create", a.handleCreateEnvs)
 	mux.HandleFunc("/api/envs/update", a.handleUpdateEnv)
 	mux.HandleFunc("/api/envs/assign", a.handleAssign)
@@ -194,6 +202,13 @@ type nodeView struct {
 	SkipReason  string     `json:"skipReason,omitempty"`
 	Delay       *DelayInfo `json:"delay,omitempty"`
 	UsedBy      string     `json:"usedBy,omitempty"`
+	// 上次实测真出口（只给自己面板看，不进日志）：ExitState
+	// ok=测到过（ExitIP/ExitLoc/ExitCountry 有值）、failed=
+	// 上次真连没测通、空=未测或记录已过期。
+	ExitState   string `json:"exitState,omitempty"`
+	ExitIP      string `json:"exitIp,omitempty"`
+	ExitLoc     string `json:"exitLoc,omitempty"`
+	ExitCountry string `json:"exitCountry,omitempty"`
 }
 
 type envView struct {
@@ -223,9 +238,15 @@ func (a *app) handleState(w http.ResponseWriter, r *http.Request) {
 		nodeKeys[n.Key] = true
 		nv := nodeView{
 			Key: n.Key, Name: n.Node.Name, Protocol: n.Node.Protocol,
-			Server: maskServer(n.Node.Server), Country: n.Country,
+			Server: maskServer(n.Node.Server), Country: n.GuessCountry,
 			SourceID: n.SourceID, SourceLabel: n.SourceLabel,
 			Supported: n.Supported, SkipReason: n.SkipReason,
+		}
+		if info, ok := a.st.knownNodeExitInfoLocked(n.Key, time.Now()); ok {
+			nv.ExitState = info.State
+			nv.ExitIP = info.IP
+			nv.ExitLoc = info.Loc
+			nv.ExitCountry = countryNameOfLoc(info.Loc)
 		}
 		if d, ok := a.st.data.Delays[n.Key]; ok {
 			dd := d
@@ -755,6 +776,143 @@ func (a *app) handleDelay(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{"ok": true, "tested": len(results), "reachable": ok, "udpSkipped": udpSkipped})
 }
 
+// handleMeasureExits 真连每个可用节点测真出口（面板「测全部
+// 节点出口」按钮）：逐个起独立端口的临时代理、经代理测到
+// 出口 IP 才算通，测完立刻杀进程删临时配置，结果存 NodeExits
+// 供节点列表显示与分配去重/同国家优先。hy2/tuic 等 UDP 节点
+// 也真测（这正是真测的意义，测延迟跳过的它们在这里能测）。
+// 并发克制（默认同时 4 个），单节点默认 8s，整批默认 180s
+// 上限，超时的剩余节点不测、如实报还剩几个。正开着的环境
+// 不受影响：它绑的节点直接用运行中的实测出口记账，不另起
+// 进程碰它。重复点击后端拦下。
+func (a *app) handleMeasureExits(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		SourceID string `json:"sourceId"`
+	}
+	_ = readJSON(r, &req)
+	a.exitTestMu.Lock()
+	if a.exitTesting {
+		a.exitTestMu.Unlock()
+		writeErrCode(w, "正在测全部节点出口，稍等测完再点", "exit_testing")
+		return
+	}
+	a.exitTesting = true
+	a.exitTestMu.Unlock()
+	defer func() {
+		a.exitTestMu.Lock()
+		a.exitTesting = false
+		a.exitTestMu.Unlock()
+	}()
+
+	a.st.mu.Lock()
+	nodes := a.st.allNodesLocked()
+	used := a.st.usedNodeKeysLocked()
+	runningExitByKey := map[string]NodeExitInfo{}
+	for _, n := range nodes {
+		envID, taken := used[n.Key]
+		if !taken {
+			continue
+		}
+		if run, ok := a.st.running[envID]; ok && run.ExitIP != "" {
+			runningExitByKey[n.Key] = NodeExitInfo{
+				State: "ok", IP: run.ExitIP, Loc: run.ExitLoc,
+				At: time.Now().Format(time.RFC3339),
+			}
+		}
+	}
+	a.st.mu.Unlock()
+
+	var targets []nodeEntry
+	for _, n := range nodes {
+		if n.Supported && (req.SourceID == "" || n.SourceID == req.SourceID) {
+			targets = append(targets, n)
+		}
+	}
+	if len(targets) == 0 {
+		writeErr(w, "还没有可用节点，先导入订阅或节点再测出口")
+		return
+	}
+	enginePath := ""
+	if a.startProxyFn == nil {
+		var err error
+		enginePath, err = ensureEngine(a.st.dir)
+		if err != nil {
+			writeErr(w, friendlyErrorText(err.Error()))
+			return
+		}
+	}
+	concurrency := a.exitTestConcurrency
+	if concurrency <= 0 {
+		concurrency = 4
+	}
+	perNode := a.exitTestTimeout
+	if perNode <= 0 {
+		perNode = 8 * time.Second
+	}
+	total := a.exitTestTotalTimeout
+	if total <= 0 {
+		total = 180 * time.Second
+	}
+	deadline := time.Now().Add(total)
+
+	var mu sync.Mutex
+	tested, reachable, remaining := 0, 0, 0
+	record := func(key string, info NodeExitInfo) {
+		a.st.mu.Lock()
+		if a.st.data.NodeExits == nil {
+			a.st.data.NodeExits = map[string]NodeExitInfo{}
+		}
+		a.st.data.NodeExits[key] = info
+		_ = a.st.saveLocked() // 测一个存一个，面板定时刷新能看到进度
+		a.st.mu.Unlock()
+		mu.Lock()
+		tested++
+		if info.State == "ok" {
+			reachable++
+		}
+		mu.Unlock()
+	}
+	sem := make(chan struct{}, concurrency)
+	var wg sync.WaitGroup
+	for _, t := range targets {
+		if info, ok := runningExitByKey[t.Key]; ok {
+			record(t.Key, info) // 正开着：用运行中的真出口，不另起进程
+			continue
+		}
+		wg.Add(1)
+		go func(t nodeEntry) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			if time.Now().After(deadline) {
+				mu.Lock()
+				remaining++
+				mu.Unlock()
+				return
+			}
+			cmd, _, cfgPath, exitIP, exitLoc, err := a.tryStartProxy(enginePath, t.Node, perNode)
+			if err == nil && exitIP != "" {
+				discardProxy(cmd, cfgPath) // 测完立刻清理，不留进程/临时配置
+				record(t.Key, NodeExitInfo{
+					State: "ok", IP: exitIP, Loc: exitLoc,
+					At: time.Now().Format(time.RFC3339),
+				})
+				return
+			}
+			discardProxy(cmd, cfgPath)
+			record(t.Key, NodeExitInfo{
+				State: "failed", At: time.Now().Format(time.RFC3339),
+			})
+		}(t)
+	}
+	wg.Wait()
+	logLine(a.st.dir, fmt.Sprintf("测全部节点出口：测了 %d 个，通了 %d 个，还剩 %d 个没测", tested, reachable, remaining))
+	writeJSON(w, map[string]any{
+		"ok": true, "tested": tested, "reachable": reachable,
+		"failed": tested - reachable, "remaining": remaining,
+	})
+}
+
 // ---- 环境 ----
 
 func (a *app) handleCreateEnvs(w http.ResponseWriter, r *http.Request) {
@@ -1274,7 +1432,7 @@ func (a *app) handleOpenEnv(w http.ResponseWriter, r *http.Request) {
 				a.st.data.NodeExits = map[string]NodeExitInfo{}
 			}
 			a.st.data.NodeExits[cand.Key] = NodeExitInfo{
-				IP: exitIP, Loc: exitLoc, At: time.Now().Format(time.RFC3339),
+				State: "ok", IP: exitIP, Loc: exitLoc, At: time.Now().Format(time.RFC3339),
 			}
 			_ = a.st.saveLocked()
 			if a.st.runningExitIPsLocked(env.ID)[exitIP] {

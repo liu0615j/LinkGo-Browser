@@ -274,7 +274,7 @@ func TestSubscriptionURLNotInBackupAndDeletedWithSource(t *testing.T) {
 }
 
 func TestPanelUpdateButtonAndVersion017(t *testing.T) {
-	if AppVersion != "0.1.9" {
+	if AppVersion != "0.1.10" {
 		t.Fatalf("version not bumped: %s", AppVersion)
 	}
 	if decideInstanceAction("0.1.7", AppVersion, true) != actionPromptReplace {
@@ -303,9 +303,10 @@ func TestPanelUpdateButtonAndVersion017(t *testing.T) {
 			t.Errorf("README missing %q", want)
 		}
 	}
-	// 未发布前 README 下载区仍指向已发布的 v0.1.5。
-	if !strings.Contains(string(readme), "releases/tag/v0.1.5") {
-		t.Error("README download must stay on published v0.1.5 until release")
+	// README 下载区指向当前发布的 v0.1.10。
+	if !strings.Contains(string(readme), "releases/tag/v0.1.10") ||
+		strings.Contains(string(readme), "releases/tag/v0.1.9") {
+		t.Error("README download must point to published v0.1.10")
 	}
 	// 隐私说法不能再和新行为矛盾。
 	for _, bad := range []string{"token 不进硬盘", "链接不会保存"} {

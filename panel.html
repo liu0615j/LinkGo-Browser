@@ -39,6 +39,10 @@
   th { color:#666; font-weight:normal; font-size:13px; }
   .delay { font-weight:bold; white-space:nowrap; }
   .delay.fast { color:#159947; } .delay.mid { color:#e07b00; } .delay.slow { color:#d92d20; } .delay.none { color:#999; font-weight:normal; }
+  .exit { white-space:nowrap; }
+  .exit.ok { color:#166534; font-weight:bold; }
+  .exit.failed { color:#c81e1e; }
+  .exit.none { color:#999; }
   .badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:12px; background:#eef0f3; color:#444; }
   .badge.direct { background:#fff4e0; color:#b25e00; }
   .badge.missing { background:#fdecec; color:#9b1c1c; }
@@ -122,7 +126,8 @@
     <div class="row">
       <button class="primary" id="importBtn">导入</button>
       <button id="delayBtn">测全部节点延迟</button>
-      <span class="small">导入后会自动在后台测延迟。hy2/tuic 这类 UDP 节点测延迟测不准，会跳过，打开环境时自动真测。</span>
+      <button id="exitBtn">测全部节点出口</button>
+      <span class="small">导入后会自动在后台测延迟。hy2/tuic 这类 UDP 节点测延迟测不准，会跳过，打开环境时自动真测。想看清每个节点真出口是哪个国家、哪个 IP，点「测全部节点出口」，展开订阅后在「出口」一列看；节点多时要等一会儿，测的过程中列表会陆续显示。</span>
     </div>
     <div id="sources"></div>
   </section>
@@ -154,6 +159,7 @@ var expandedSources = {}; // 哪些订阅展开了节点列表（默认全收起
 var updatingSources = {}; // 正在一键更新的订阅，按钮禁用防重复点（定时刷新重渲染后也保持）
 var busyOpen = false;     // 正在打开环境，防重复点
 var assigningMissing = false; // 正在批量分配节点，按钮禁用防重复点
+var measuringExits = false;   // 正在测全部节点出口，按钮禁用防重复点
 function $(id){ return document.getElementById(id); }
 function esc(s){ return String(s==null?"":s).replace(/[&<>"']/g, function(c){ return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]; }); }
 // banner 不再把页面滚回顶部（那是 tai 说的页面向上跑），
@@ -184,6 +190,16 @@ function delayHTML(d){
     return '<span class="delay ' + cls + '">' + d.ms + ' ms</span>';
   }
   return '<span class="delay none">连不上</span>';
+}
+// 节点真出口一列：测到过显示实际国家+IP，没测过「未测」，
+// 上次真连没测通「连不上」。国家是实测的，不是按名字猜的。
+function exitHTML(n){
+  if(n.exitIp){
+    var where = n.exitCountry || n.exitLoc || "";
+    return '<span class="exit ok">' + esc(where ? where + " " + n.exitIp : n.exitIp) + '</span>';
+  }
+  if(n.exitState === "failed") return '<span class="exit failed">连不上</span>';
+  return '<span class="exit none">未测</span>';
 }
 
 // 把批量分配结果说成人话：分了几个、哪几个换了国家、还剩几个。
@@ -240,10 +256,11 @@ function render(){
       '<button data-act="delay-src" data-id="' + src.id + '">测延迟</button>' +
       '<button class="danger" data-act="del-src" data-id="' + src.id + '">删除这条</button></div>';
     if(!expanded) return; // 默认收起：100 个节点不摊开，面板不拉长
-    html += '<div class="table-wrap"><table><tr><th>节点</th><th>协议</th><th>国家（按名字猜）</th><th>延迟</th><th>状态</th><th></th></tr>';
+    html += '<div class="table-wrap"><table><tr><th>节点</th><th>协议</th><th>国家（按名字猜）</th><th>出口（实测）</th><th>延迟</th><th>状态</th><th></th></tr>';
     state.nodes.filter(function(n){ return n.sourceId === src.id; }).forEach(function(n){
       html += "<tr><td>" + esc(n.name) + ' <span class="small">' + esc(n.server) + "</span></td>" +
         "<td>" + esc(n.protocol) + "</td><td>" + esc(n.country || "未知") + "</td>" +
+        "<td>" + exitHTML(n) + "</td>" +
         "<td>" + delayHTML(n.delay) + "</td>" +
         "<td>" + (n.supported
             ? (n.usedBy ? '<span class="badge">已分给 ' + esc(n.usedBy) + "</span>" : '<span class="badge running">空闲</span>')
@@ -450,8 +467,10 @@ document.addEventListener("click", function(ev){
     state.nodes.forEach(function(n){
       if(!n.supported) return;
       var taken = n.usedBy && n.key !== env.nodeKey;
+      var exitLabel = n.exitIp ? "，出口 " + (n.exitCountry || n.exitLoc || "") + " " + n.exitIp
+        : (n.exitState === "failed" ? "，出口连不上" : "");
       opts += '<option value="' + n.key + '"' + (n.key === env.nodeKey ? " selected" : "") + (taken ? " disabled" : "") + ">" +
-        esc(n.name) + (n.country ? "（" + esc(n.country) + "）" : "") + (taken ? "（已被 " + esc(n.usedBy) + " 占用）" : "") + "</option>";
+        esc(n.name) + (n.country ? "（" + esc(n.country) + exitLabel + "）" : (exitLabel ? "（" + esc(exitLabel.slice(1)) + "）" : "")) + (taken ? "（已被 " + esc(n.usedBy) + " 占用）" : "") + "</option>";
     });
     openModal("给「" + env.name + "」换节点",
       '<label>选一个没被占用的节点</label><select id="mNode">' + opts + "</select>" +
@@ -493,6 +512,34 @@ $("delayBtn").onclick = function(){
       (r.udpSkipped ? "另有 " + r.udpSkipped + " 个 UDP 节点测延迟测不准已跳过，打开时自动真测。" : ""), "ok"); return refresh();
   }).catch(function(e){ banner(e.message, "error"); })
     .then(function(){ btn.disabled = false; btn.textContent = "测全部节点延迟"; });
+};
+$("exitBtn").onclick = function(){
+  if(measuringExits) return;
+  measuringExits = true;
+  var btn = $("exitBtn"); btn.disabled = true;
+  var started = Date.now();
+  btn.textContent = "测出口中…";
+  banner("正在逐个真连节点测出口，节点多时要等一会儿。展开订阅能看到「出口」一列陆续显示，测的过程中环境照常能打开。", "info");
+  var timer = setInterval(function(){
+    btn.textContent = "测出口中…已等 " + Math.round((Date.now() - started) / 1000) + " 秒";
+  }, 1000);
+  api("/api/nodes/exits", {}).then(function(r){
+    var msg = "测完出口：测了 " + r.tested + " 个节点，" + r.reachable + " 个通了";
+    if(r.failed) msg += "，" + r.failed + " 个连不上";
+    msg += "。展开订阅看「出口」一列，每个节点真出口是哪个国家、哪个 IP 都写在那里。";
+    if(r.remaining) msg += "还有 " + r.remaining + " 个没测（等太久先停了），再点一次「测全部节点出口」接着测。";
+    banner(msg, r.remaining ? "info" : "ok");
+    // 测完把订阅展开，出口列直接能看见，不用再点。
+    if(state) state.sources.forEach(function(s){ expandedSources[s.id] = true; });
+    return refresh();
+  }).catch(function(e){
+    banner(e.message, "error");
+    return refresh();
+  }).then(function(){
+    clearInterval(timer);
+    measuringExits = false;
+    btn.disabled = false; btn.textContent = "测全部节点出口";
+  });
 };
 $("createBtn").onclick = function(){
   var btn = $("createBtn");

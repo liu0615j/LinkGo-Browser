@@ -19,7 +19,7 @@ import (
 )
 
 const AppName = "链行多开浏览器"
-const AppVersion = "0.1.9"
+const AppVersion = "0.1.10"
 
 // Fingerprint 是一个环境固定不变的指纹。建环境时生成一次，存下来，
 // 以后每次打开都用同一套，不会变来变去。
@@ -72,13 +72,16 @@ type Env struct {
 	LastExitIP string `json:"lastExitIp,omitempty"`
 }
 
-// NodeExitInfo 是某个节点上次实测的出口（打开环境时测得）。
+// NodeExitInfo 是某个节点上次实测的出口（打开环境或点「测全部
+// 节点出口」时测得）。State=ok 时 IP/Loc 是真出口；State=failed
+// 表示上次真连没测通（IP/Loc 为空），面板显示「连不上」。
 // 只存本机数据文件，不含凭据，不进日志。出口可能变化，
-// 超过 nodeExitCacheTTL 后不再拿它避让，以打开时实测为准。
+// 超过 nodeExitCacheTTL 后不再拿它避让/显示，以重新实测为准。
 type NodeExitInfo struct {
-	IP  string `json:"ip"`
-	Loc string `json:"loc,omitempty"`
-	At  string `json:"at"`
+	State string `json:"state,omitempty"` // ok / failed；旧数据为空但有 IP 时按 ok
+	IP    string `json:"ip,omitempty"`
+	Loc   string `json:"loc,omitempty"`
+	At    string `json:"at"`
 }
 
 const nodeExitCacheTTL = 7 * 24 * time.Hour
@@ -211,7 +214,12 @@ type nodeEntry struct {
 	Node        configimport.Node
 	Supported   bool
 	SkipReason  string
-	Country     string
+	// Country 是分配/指纹用的国家：有新鲜的实测出口时以实测
+	// 国家为准（名字写韩国、实际出口日本就按日本），没有实测
+	// 才退回按名字猜。GuessCountry 保留名字猜测，面板「国家
+	// （按名字猜）」一列显示它，真出口看「出口」一列。
+	Country      string
+	GuessCountry string
 }
 
 func (s *store) allNodesLocked() []nodeEntry {
@@ -224,7 +232,14 @@ func (s *store) allNodesLocked() []nodeEntry {
 		for _, n := range src.Profile.Nodes {
 			e := nodeEntry{
 				Key: nodeKey(src.ID, n), SourceID: src.ID, SourceLabel: label,
-				Node: n, Country: guessCountry(n.Name),
+				Node: n, Country: guessCountry(n.Name), GuessCountry: guessCountry(n.Name),
+			}
+			// 实测出口国家优先于名字猜测：分配同国家、建环境指纹
+			// 都按真出口走，名字写错国家也不会分错。
+			if info, ok := s.knownNodeExitInfoLocked(e.Key, time.Now()); ok && info.IP != "" {
+				if c := countryNameOfLoc(info.Loc); c != "" {
+					e.Country = c
+				}
 			}
 			if _, err := singboxgen.Generate([]configimport.Node{n}, genOptions(0)); err != nil {
 				e.SkipReason = skipReasonOf(n)
@@ -554,15 +569,32 @@ func (s *store) runningExitIPsLocked(excludeEnvID string) map[string]bool {
 	return out
 }
 
-// knownNodeExitLocked 返回节点缓存的实测出口 IP；缓存过期（超过
-// nodeExitCacheTTL）或没有记录时返回空，调用方以打开时实测为准，
-// 不会因为旧缓存把节点永久排除。
-func (s *store) knownNodeExitLocked(key string, now time.Time) string {
+// knownNodeExitInfoLocked 返回节点缓存的上次实测出口记录；
+// 缓存过期（超过 nodeExitCacheTTL）或没有记录时 ok=false，
+// 调用方以重新实测为准，不会因为旧缓存把节点永久排除，
+// 面板上过期记录也显示回「未测」，提醒重新测。
+func (s *store) knownNodeExitInfoLocked(key string, now time.Time) (NodeExitInfo, bool) {
 	info, ok := s.data.NodeExits[key]
-	if !ok || info.IP == "" {
-		return ""
+	if !ok {
+		return NodeExitInfo{}, false
+	}
+	if info.State == "" && info.IP != "" {
+		info.State = "ok" // 旧版数据只有 IP/Loc，没有 State
+	}
+	if info.State != "ok" && info.State != "failed" {
+		return NodeExitInfo{}, false
 	}
 	if at, err := time.Parse(time.RFC3339, info.At); err == nil && now.Sub(at) > nodeExitCacheTTL {
+		return NodeExitInfo{}, false
+	}
+	return info, true
+}
+
+// knownNodeExitLocked 返回节点缓存的实测出口 IP（测不通/过期/
+// 没记录时返回空），分配与打开去重用。
+func (s *store) knownNodeExitLocked(key string, now time.Time) string {
+	info, ok := s.knownNodeExitInfoLocked(key, now)
+	if !ok {
 		return ""
 	}
 	return info.IP
