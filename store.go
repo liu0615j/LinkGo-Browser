@@ -19,7 +19,7 @@ import (
 )
 
 const AppName = "链行多开浏览器"
-const AppVersion = "0.1.10"
+const AppVersion = "0.1.12"
 
 // Fingerprint 是一个环境固定不变的指纹。建环境时生成一次，存下来，
 // 以后每次打开都用同一套，不会变来变去。
@@ -42,7 +42,11 @@ type Fingerprint struct {
 
 // Env 是一个浏览器环境：独立目录、独立登录、固定指纹、一个专属节点。
 type Env struct {
-	ID       string `json:"id"`
+	ID string `json:"id"`
+	// Num 是环境号（环境 3 的 3）。新建时先补空着的最小号，
+	// 没有空号再往后排；重置保留号码。旧版数据没有这个字段，
+	// 启动时从名字「环境 N」回填（见 backfillEnvNumsLocked）。
+	Num      int    `json:"num,omitempty"`
 	Name     string `json:"name"`
 	Group    string `json:"group"`
 	Note     string `json:"note"`
@@ -70,6 +74,12 @@ type Env struct {
 	// 订阅商中转落到同一出口，只按节点去重不够，打开时要按
 	// 实测出口 IP 与已运行环境去重。只存本机，不进日志。
 	LastExitIP string `json:"lastExitIp,omitempty"`
+	// LoginDataKnown 是上次检测到的登录状态（面板「有登录
+	// 数据/未登录」标记，见 login.go）：只存有没有，不存
+	// 账号信息。Cookies 文件被 Chrome 占用读不了时退回
+	// 这个值；nil 表示还没检测过。状态接口不暴露本字段，
+	// 只暴露算好的 hasLoginData。
+	LoginDataKnown *bool `json:"loginDataKnown,omitempty"`
 }
 
 // NodeExitInfo 是某个节点上次实测的出口（打开环境或点「测全部
@@ -162,10 +172,14 @@ func openStore(dir string) (*store, error) {
 	if s.data.NextNum < 1 {
 		s.data.NextNum = 1
 	}
+	// 旧版环境没有 Num：从名字回填，列表按号码排。
+	numsChanged := s.backfillEnvNumsLocked()
+	s.sortEnvsByNumLocked()
+	s.syncNextNumLocked()
 	// 旧版本数据没有 OpenedOnce 记录：环境目录里已有浏览器文件，
 	// 说明以前成功打开过（可能已登录），补记上，免得被当成新环境
 	// 擅自换节点/改语言时区。
-	changed := false
+	changed := numsChanged
 	for i := range s.data.Envs {
 		if s.data.Envs[i].OpenedOnce {
 			continue
@@ -198,6 +212,116 @@ func newID() string {
 	b := make([]byte, 8)
 	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
+}
+
+// parseEnvNum 解析自动命名「环境 N」的号码；改过名字的返回 0。
+func parseEnvNum(name string) int {
+	name = strings.TrimSpace(name)
+	if !strings.HasPrefix(name, "环境") {
+		return 0
+	}
+	rest := strings.TrimSpace(strings.TrimPrefix(name, "环境"))
+	if rest == "" {
+		return 0
+	}
+	n := 0
+	for _, c := range rest {
+		if c < '0' || c > '9' {
+			return 0
+		}
+		n = n*10 + int(c-'0')
+	}
+	return n
+}
+
+// usedEnvNumsLocked 返回已被占用的环境号：Num 字段和自动命名
+// 「环境 N」都算占用，免得新建的「环境 3」和已有环境重名重号。
+func (s *store) usedEnvNumsLocked() map[int]bool {
+	used := map[int]bool{}
+	for _, e := range s.data.Envs {
+		if e.Num > 0 {
+			used[e.Num] = true
+		}
+		if n := parseEnvNum(e.Name); n > 0 {
+			used[n] = true
+		}
+	}
+	return used
+}
+
+// allocateEnvNumsLocked 分 count 个环境号：先补空着的最小号
+// （删掉环境 3 后新建先用 3），没有空号再往后排，不重号。
+func (s *store) allocateEnvNumsLocked(count int) []int {
+	used := s.usedEnvNumsLocked()
+	nums := make([]int, 0, count)
+	for n := 1; len(nums) < count; n++ {
+		if !used[n] {
+			used[n] = true
+			nums = append(nums, n)
+		}
+	}
+	return nums
+}
+
+// backfillEnvNumsLocked 给旧版环境补 Num：先按名字「环境 N」认领
+// （号码没被占才认），认不到的（改过名或重号）分最小空号。
+// 已有环境的名字一律不动。返回是否有改动。
+func (s *store) backfillEnvNumsLocked() bool {
+	changed := false
+	claimed := map[int]bool{}
+	for i := range s.data.Envs {
+		if s.data.Envs[i].Num > 0 {
+			claimed[s.data.Envs[i].Num] = true
+		}
+	}
+	for i := range s.data.Envs {
+		e := &s.data.Envs[i]
+		if e.Num > 0 {
+			continue
+		}
+		if n := parseEnvNum(e.Name); n > 0 && !claimed[n] {
+			e.Num = n
+			claimed[n] = true
+			changed = true
+		}
+	}
+	for i := range s.data.Envs {
+		e := &s.data.Envs[i]
+		if e.Num > 0 {
+			continue
+		}
+		for n := 1; ; n++ {
+			if !claimed[n] {
+				e.Num = n
+				claimed[n] = true
+				changed = true
+				break
+			}
+		}
+	}
+	return changed
+}
+
+// sortEnvsByNumLocked 让环境列表按号码排（补号的新环境回到
+// 它号码的位置，不堆在最后）。号码相同保持原顺序。
+func (s *store) sortEnvsByNumLocked() {
+	sort.SliceStable(s.data.Envs, func(i, j int) bool {
+		return s.data.Envs[i].Num < s.data.Envs[j].Num
+	})
+}
+
+// syncNextNumLocked 维护旧字段 NextNum（降级回旧版时它只会
+// 往后排，不会和现有环境重号）。
+func (s *store) syncNextNumLocked() {
+	max := 0
+	for n := range s.usedEnvNumsLocked() {
+		if n > max {
+			max = n
+		}
+	}
+	if s.data.NextNum < max+1 {
+		s.data.NextNum = max + 1
+	}
 }
 
 // nodeKey 是节点在本机内的稳定标识（不含凭据，可安全出现在界面/日志里）。

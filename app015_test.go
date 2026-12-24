@@ -39,7 +39,7 @@ func TestConsoleChildrenHidden(t *testing.T) {
 }
 
 func TestVersion015Replace(t *testing.T) {
-	if AppVersion != "0.1.10" {
+	if AppVersion != "0.1.12" {
 		t.Fatalf("version not bumped: %s", AppVersion)
 	}
 	if decideInstanceAction("0.1.4", AppVersion, true) != actionPromptReplace {

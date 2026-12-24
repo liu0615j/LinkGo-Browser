@@ -162,6 +162,18 @@ func (a *app) handleBackupImport(w http.ResponseWriter, r *http.Request) {
 			newEnv.ID = newID()
 		}
 		existingIDs[newEnv.ID] = true
+		// 环境号不能和现有环境重号：号空着就保留（自动命名
+		// 与号码一致），被占或旧备份没号就补最小空号；
+		// 用户改过的名字不动。
+		usedNums := a.st.usedEnvNumsLocked()
+		if newEnv.Num <= 0 || usedNums[newEnv.Num] {
+			newEnv.Num = a.st.allocateEnvNumsLocked(1)[0]
+		}
+		if parseEnvNum(newEnv.Name) > 0 {
+			newEnv.Name = fmt.Sprintf("环境 %d", newEnv.Num)
+		}
+		// 登录标记按恢复后的实际数据重新检测，不沿用备份里的旧值。
+		newEnv.LoginDataKnown = nil
 		idMap[env.ID] = newEnv.ID
 		// 节点按名字重新匹配没被占用的；匹配不到就留空，界面提示重新分配。
 		newEnv.NodeKey = ""
@@ -184,6 +196,8 @@ func (a *app) handleBackupImport(w http.ResponseWriter, r *http.Request) {
 		a.st.data.Envs = append(a.st.data.Envs, newEnv)
 		restored++
 	}
+	a.st.sortEnvsByNumLocked()
+	a.st.syncNextNumLocked()
 	if err := a.st.saveLocked(); err != nil {
 		writeErr(w, "保存失败，请检查磁盘空间后重试")
 		return

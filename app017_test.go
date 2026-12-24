@@ -274,7 +274,7 @@ func TestSubscriptionURLNotInBackupAndDeletedWithSource(t *testing.T) {
 }
 
 func TestPanelUpdateButtonAndVersion017(t *testing.T) {
-	if AppVersion != "0.1.10" {
+	if AppVersion != "0.1.12" {
 		t.Fatalf("version not bumped: %s", AppVersion)
 	}
 	if decideInstanceAction("0.1.7", AppVersion, true) != actionPromptReplace {

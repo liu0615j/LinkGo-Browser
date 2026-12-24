@@ -44,6 +44,9 @@ type app struct {
 	maxOpenAttempts      int
 	openTotalTimeout     time.Duration
 	perAttemptTimeout    time.Duration
+	// login 检测各环境有没有登录数据（面板标记，见 login.go），
+	// 带文件指纹缓存，零值可用。
+	login loginDetector
 }
 
 func (a *app) browser() (string, string) {
@@ -91,6 +94,7 @@ func (a *app) routes() http.Handler {
 	mux.HandleFunc("/api/envs/open", a.handleOpenEnv)
 	mux.HandleFunc("/api/envs/close", a.handleCloseEnv)
 	mux.HandleFunc("/api/envs/delete", a.handleDeleteEnv)
+	mux.HandleFunc("/api/envs/reset", a.handleResetEnv)
 	mux.HandleFunc("/api/backup/export", a.handleBackupExport)
 	mux.HandleFunc("/api/backup/import", a.handleBackupImport)
 	mux.HandleFunc("/api/quit", a.handleQuit)
@@ -221,9 +225,31 @@ type envView struct {
 	// DuplicateExit: 历史数据里两个运行环境同出口 IP 时为 true，
 	// 面板醒目提醒（新版打开时已按实测出口去重，不应再发生）。
 	DuplicateExit bool `json:"duplicateExit,omitempty"`
+	// HasLoginData：环境里有没有登录数据（关着也能看，
+	// 见 login.go）。面板据此显示「有登录数据/未登录」。
+	HasLoginData bool `json:"hasLoginData"`
 }
 
 func (a *app) handleState(w http.ResponseWriter, r *http.Request) {
+	// 登录状态标记：先在锁外检测各环境 Cookies（文件 IO
+	// 不占锁；带指纹缓存，面板频繁刷新不反复解析）。
+	// 检测失败（文件被 Chrome 占用）退回上次已知状态。
+	type loginSnap struct {
+		id       string
+		fallback bool
+	}
+	a.st.mu.Lock()
+	snaps := make([]loginSnap, 0, len(a.st.data.Envs))
+	for _, e := range a.st.data.Envs {
+		fb := e.LoginDataKnown != nil && *e.LoginDataKnown
+		snaps = append(snaps, loginSnap{e.ID, fb})
+	}
+	a.st.mu.Unlock()
+	loginByID := make(map[string]bool, len(snaps))
+	for _, s := range snaps {
+		loginByID[s.id] = a.login.detect(s.id, filepath.Join(a.st.dir, "profiles", s.id), s.fallback)
+	}
+
 	a.st.mu.Lock()
 	defer a.st.mu.Unlock()
 	nodes := a.st.allNodesLocked()
@@ -288,11 +314,21 @@ func (a *app) handleState(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	envViews := make([]envView, 0, len(a.st.data.Envs))
-	for _, e := range a.st.data.Envs {
+	loginChanged := false
+	for i := range a.st.data.Envs {
+		e := a.st.data.Envs[i]
 		ev := envView{Env: e}
 		// 节点身份（服务器/端口）只存本机供对回，状态接口不暴露
 		// 完整服务器地址（与节点列表 maskServer 同一口径）。
 		ev.NodeProtocol, ev.NodeServer, ev.NodePort = "", "", 0
+		// 登录标记只暴露算好的布尔，上次已知状态原字段不外露。
+		ev.LoginDataKnown = nil
+		ev.HasLoginData = loginByID[e.ID]
+		if e.LoginDataKnown == nil || *e.LoginDataKnown != ev.HasLoginData {
+			v := ev.HasLoginData
+			a.st.data.Envs[i].LoginDataKnown = &v
+			loginChanged = true
+		}
 		if run, ok := a.st.running[e.ID]; ok {
 			ev.Running = true
 			ev.ExitIP = run.ExitIP
@@ -304,6 +340,9 @@ func (a *app) handleState(w http.ResponseWriter, r *http.Request) {
 			ev.NodeMissing = true
 		}
 		envViews = append(envViews, ev)
+	}
+	if loginChanged {
+		_ = a.st.saveLocked() // 存上次已知登录状态，失败不影响面板
 	}
 	browserPath, browserName := findBrowser()
 	writeJSON(w, map[string]any{
@@ -987,15 +1026,17 @@ func (a *app) handleCreateEnvs(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	nowText := time.Now().Format("2006-01-02 15:04")
+	// 环境号先补空号（删掉环境 3 后新建先用 3），没有空号再往后排。
+	nums := a.st.allocateEnvNumsLocked(req.Count)
 	for i := 0; i < req.Count; i++ {
 		env := Env{
 			ID:        newID(),
-			Name:      fmt.Sprintf("环境 %d", a.st.data.NextNum),
+			Num:       nums[i],
+			Name:      fmt.Sprintf("环境 %d", nums[i]),
 			Group:     strings.TrimSpace(req.Group),
 			Direct:    req.Direct,
 			CreatedAt: nowText,
 		}
-		a.st.data.NextNum++
 		if req.Direct {
 			env.Fingerprint = newFingerprint("中国")
 			env.Country = ""
@@ -1007,6 +1048,8 @@ func (a *app) handleCreateEnvs(w http.ResponseWriter, r *http.Request) {
 		}
 		a.st.data.Envs = append(a.st.data.Envs, env)
 	}
+	a.st.sortEnvsByNumLocked()
+	a.st.syncNextNumLocked()
 	if err := a.st.saveLocked(); err != nil {
 		writeErr(w, "保存失败，请检查磁盘空间后重试")
 		return
@@ -1601,6 +1644,90 @@ func (a *app) handleDeleteEnv(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = os.RemoveAll(extDir)
 	writeJSON(w, map[string]any{"ok": true})
+}
+
+// handleResetEnv 重置一个环境：清掉登录、Cookie、浏览记录，
+// 变回刚建的样子；环境号、名字、备注、分组、节点、指纹都保留
+// （指纹存在数据文件里，不在浏览器目录里，删目录不会换指纹）。
+// 环境正开着时先自动关闭再重置，少让用户多点一次。
+func (a *app) handleResetEnv(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ID string `json:"id"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeErr(w, "请求不对")
+		return
+	}
+	a.st.mu.Lock()
+	env := a.findEnvLocked(req.ID)
+	if env == nil {
+		a.st.mu.Unlock()
+		writeErr(w, "这个环境已经不在了")
+		return
+	}
+	if a.st.opening[req.ID] {
+		a.st.mu.Unlock()
+		writeErr(w, "这个环境正在打开中，等它打开完再重置")
+		return
+	}
+	name := env.Name
+	wasRunning := false
+	if run, ok := a.st.running[req.ID]; ok {
+		wasRunning = true
+		killTree(run.Browser)
+		killTree(run.SingBox)
+		delete(a.st.running, req.ID)
+	}
+	a.st.mu.Unlock()
+
+	// 只清这个环境自己的目录。浏览器进程可能还没完全退出，
+	// 稍等重试；删不干净就如实报错，不假装重置成功。
+	profileDir := filepath.Join(a.st.dir, "profiles", req.ID)
+	extDir := filepath.Join(a.st.dir, "extensions", req.ID)
+	removed := false
+	for i := 0; i < 10; i++ {
+		if err := os.RemoveAll(profileDir); err == nil {
+			if _, serr := os.Stat(profileDir); os.IsNotExist(serr) {
+				removed = true
+				break
+			}
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	if !removed {
+		writeErr(w, "重置没完成：这个环境的登录数据删不掉，可能浏览器还没退干净。等几秒再点一次「重置」")
+		return
+	}
+	_ = os.RemoveAll(extDir) // 指纹扩展下次打开时按原指纹重建
+	if err := os.MkdirAll(profileDir, 0o700); err != nil {
+		writeErr(w, "重置没完成：环境目录建不回来，请检查磁盘空间后重试")
+		return
+	}
+
+	a.st.mu.Lock()
+	env = a.findEnvLocked(req.ID)
+	if env == nil {
+		a.st.mu.Unlock()
+		writeErr(w, "这个环境已经不在了")
+		return
+	}
+	// 变回刚建的样子：没打开过、上次出口记录清掉；
+	// 号、名字、备注、分组、节点、指纹都不动。
+	env.OpenedOnce = false
+	env.LastExitIP = ""
+	env.LastExitLoc = ""
+	// 登录标记立即变「未登录」，缓存一并清掉。
+	noLogin := false
+	env.LoginDataKnown = &noLogin
+	a.login.forget(req.ID)
+	err := a.st.saveLocked()
+	a.st.mu.Unlock()
+	if err != nil {
+		writeErr(w, "登录数据已清掉，但保存状态失败，请检查磁盘空间")
+		return
+	}
+	logLine(a.st.dir, fmt.Sprintf("重置环境 %s（原先开着=%v）", name, wasRunning))
+	writeJSON(w, map[string]any{"ok": true, "wasRunning": wasRunning, "name": name})
 }
 
 func (a *app) handleQuit(w http.ResponseWriter, r *http.Request) {

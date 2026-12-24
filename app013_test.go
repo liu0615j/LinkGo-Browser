@@ -427,7 +427,7 @@ func TestStateDuplicateExitWarningAndPanel(t *testing.T) {
 			t.Errorf("panel missing %q", want)
 		}
 	}
-	if AppVersion != "0.1.10" {
+	if AppVersion != "0.1.12" {
 		t.Fatalf("version not bumped: %s", AppVersion)
 	}
 	if decideInstanceAction("0.1.6", AppVersion, true) != actionPromptReplace {

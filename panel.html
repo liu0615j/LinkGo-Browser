@@ -47,6 +47,8 @@
   .badge.direct { background:#fff4e0; color:#b25e00; }
   .badge.missing { background:#fdecec; color:#9b1c1c; }
   .badge.running { background:#e9f9ee; color:#166534; }
+  .badge.login { background:#e0e7ff; color:#3730a3; font-weight:bold; }
+  .badge.nologin { background:#f3f4f6; color:#9ca3af; }
   .small { color:#888; font-size:12px; }
   .src-head { display:flex; align-items:center; gap:10px; margin:14px 0 4px; flex-wrap:wrap; cursor:pointer; padding:10px 12px; border:1px solid #e3e6ea; border-radius:10px; background:#fafbfc; }
   .src-head:hover { background:#f0f3f7; }
@@ -309,7 +311,10 @@ function render(){
       ? '<span class="badge running">已打开</span>' + (e.exitIp ? '<div class="small">出口 IP ' + esc(e.exitIp) + (e.exitLoc ? "（" + esc((e.exitCountry ? e.exitCountry + " " : "") + e.exitLoc) + "）" : "") + "</div>" : "") +
         (e.duplicateExit ? '<div class="small" style="color:#c0392b;font-weight:bold">⚠ 出口 IP 和别的已打开环境一样！关掉这个环境，再点「自动换可用节点」打开</div>' : "")
       : '<span class="small">未打开</span>';
-    eh += "<tr><td><b>" + esc(e.name) + "</b>" +
+    eh += "<tr><td><b>" + esc(e.name) + "</b> " +
+      (e.hasLoginData
+        ? '<span class="badge login">有登录数据</span>'
+        : '<span class="badge nologin">未登录</span>') +
       (e.group ? ' <span class="badge">' + esc(e.group) + "</span>" : "") +
       (e.note ? '<div class="small">' + esc(e.note) + "</div>" : "") + "</td>" +
       "<td>" + nodeCell + "</td>" +
@@ -323,6 +328,7 @@ function render(){
         ? '<button data-act="auto-swap-env" data-id="' + e.id + '">自动换可用节点</button> ' : "") +
       '<button data-act="edit-env" data-id="' + e.id + '">改名/备注</button> ' +
       '<button data-act="assign-env" data-id="' + e.id + '">换节点</button> ' +
+      '<button class="danger" data-act="reset-env" data-id="' + e.id + '" data-name="' + esc(e.name) + '">重置</button> ' +
       '<button class="danger" data-act="del-env" data-id="' + e.id + '" data-name="' + esc(e.name) + '">删除</button>' +
       "</td></tr>";
   });
@@ -445,6 +451,13 @@ document.addEventListener("click", function(ev){
     btn.disabled = true; btn.textContent = "关闭中…";
     api("/api/envs/close", {id:id}).then(function(){ setTimeout(refresh, 600); })
       .catch(function(e){ banner(e.message, "error"); refresh(); });
+  } else if(act === "reset-env"){
+    if(!confirm("重置环境「" + btn.getAttribute("data-name") + "」？会清掉这个环境的登录、Cookie 和浏览记录，变回刚建的样子。环境号、名字、备注、分组和节点都保留。环境正开着会先自动关闭。清掉的登录找不回来。")) return;
+    btn.disabled = true; btn.textContent = "重置中…";
+    api("/api/envs/reset", {id:id}).then(function(r){
+      banner("环境「" + (r.name || "") + "」已重置，登录和记录都清掉了，环境号和节点没变。再点「打开」就是未登录的新环境。", "ok");
+      return refresh();
+    }).catch(function(e){ banner(e.message, "error"); refresh(); });
   } else if(act === "del-env"){
     if(!confirm("删除环境「" + btn.getAttribute("data-name") + "」？这个环境的登录状态会一起删掉，找不回来。")) return;
     btn.disabled = true; btn.textContent = "删除中…";

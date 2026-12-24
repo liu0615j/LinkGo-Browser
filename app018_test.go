@@ -12,7 +12,7 @@ import (
 // 单次尝试/总预算放宽到慢订阅能下完。慢 body 回归测试在
 // internal/configimport/fetch_slow_test.go。
 func TestVersion018AndFetchBudgets(t *testing.T) {
-	if AppVersion != "0.1.10" {
+	if AppVersion != "0.1.12" {
 		t.Fatalf("version not bumped: %s", AppVersion)
 	}
 	if decideInstanceAction("0.1.7", AppVersion, true) != actionPromptReplace {
