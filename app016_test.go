@@ -27,7 +27,7 @@ func TestPanelFillsWidth(t *testing.T) {
 }
 
 func TestVersion016Replace(t *testing.T) {
-	if AppVersion != "0.1.12" {
+	if AppVersion != "0.1.13" {
 		t.Fatalf("version not bumped: %s", AppVersion)
 	}
 	if decideInstanceAction("0.1.5", AppVersion, true) != actionPromptReplace {

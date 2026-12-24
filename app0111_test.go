@@ -16,7 +16,7 @@ import (
 // 新建变环境7），要先补空号。全部假数据。
 
 func TestVersion0111(t *testing.T) {
-	if AppVersion != "0.1.12" {
+	if AppVersion != "0.1.13" {
 		t.Fatalf("version not bumped: %s", AppVersion)
 	}
 	if decideInstanceAction("0.1.10", AppVersion, true) != actionPromptReplace {

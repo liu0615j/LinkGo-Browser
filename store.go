@@ -19,7 +19,7 @@ import (
 )
 
 const AppName = "链行多开浏览器"
-const AppVersion = "0.1.12"
+const AppVersion = "0.1.13"
 
 // Fingerprint 是一个环境固定不变的指纹。建环境时生成一次，存下来，
 // 以后每次打开都用同一套，不会变来变去。

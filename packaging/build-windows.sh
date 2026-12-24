@@ -6,7 +6,7 @@
 # 可调环境变量：GO / OUTPUT_DIR / SINGBOX_ZIP / SKIP_TESTS=1
 set -euo pipefail
 
-VERSION="0.1.12"
+VERSION="0.1.13"
 SINGBOX_VERSION="1.14.9"
 SINGBOX_ASSET="sing-box-${SINGBOX_VERSION}-windows-amd64.zip"
 SINGBOX_URL="https://github.com/SagerNet/sing-box/releases/download/v${SINGBOX_VERSION}/${SINGBOX_ASSET}"

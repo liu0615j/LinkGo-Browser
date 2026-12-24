@@ -13,9 +13,9 @@
 
 ## 下载
 
-- Windows 版（当前 0.1.12）：到
-  [Release 下载区](https://github.com/liu0615j/LinkGo-Browser/releases/tag/v0.1.12)
-  下载 `LinkGo-Browser-Windows-0.1.12.exe`，双击即用，免安装。
+- Windows 版（当前 0.1.13）：到
+  [Release 下载区](https://github.com/liu0615j/LinkGo-Browser/releases/tag/v0.1.13)
+  下载 `LinkGo-Browser-Windows-0.1.13.exe`，双击即用，免安装。
 - 软件未签名，Windows 可能弹出蓝色提醒，点「更多信息」→「仍要运行」。
 - 这是免安装单文件，不会自己在桌面建图标。想放桌面：右键这个 exe →
   「显示更多选项」→「发送到」→「桌面快捷方式」。
@@ -83,7 +83,8 @@
 - 环境列表显示登录状态：登着账号的环境标「有登录数据」，
   刚建、重置后或退出登录清干净的标「未登录」，环境关着
   也能看清哪个登着。配合备注写上登的是哪个号，不会弄混。
-  检测只看 Cookie 的域名和名字，不读登录内容。
+  检测只看 Cookie 的域名和名字，不读登录内容；
+  Muse、Claude、ChatGPT 等 AI 站点的登录也能认出来。
 - 备份导出与恢复导入。**备份含登录状态，谁拿到谁就能登你的账号，
   千万别发给别人。**备份不含订阅链接和节点凭据。
 - 数据只存在这台电脑上（`%AppData%\LinkGoBrowser`），

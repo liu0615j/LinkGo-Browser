@@ -37,6 +37,18 @@ import (
 //   - jd.com：pt_key、pin；taobao.com / tmall.com：tracknick、lgc
 //   - xiaohongshu.com：web_session；kuaishou.com：passToken
 //   - qq.com：p_skey、skey
+//   - muse.ai：hatch_sess（会话 Cookie 也算，见下）
+//   - claude.ai：sessionKey
+//   - chatgpt.com：__Secure-next-auth.session-token（含分片 .0/.1）
+//
+// 微信网页版（wx.qq.com）故意不加：关浏览器就要重新扫码是
+// 微信自身设计，标记「未登录」与实际一致，加了会假标有登录。
+//
+// 例外：muse.ai 的 hatch_sess 即使是会话 Cookie
+// （expires_utc=0）也算有登录数据——tai 2026-12-24 真机
+// 实测关浏览器再打开 Muse 不用重新登录，登录态实际留着，
+// 按会话 Cookie 排除会漏标。退出登录后网站清掉该 Cookie，
+// 标记照样消失。其余规则的会话 Cookie 仍不算。
 //
 // 边界（如实说）：登录态只存在 localStorage / IndexedDB 里、
 // 不走 Cookie 的网站（比如 Discord、Telegram 网页版）检测
@@ -54,58 +66,72 @@ import (
 type loginCookieRule struct {
 	hostSuffix string   // 域名后缀，如 "google.com"（匹配 .google.com、accounts.google.com）
 	names      []string // 该域名下的登录 Cookie 名
+	// allowSession 为 true 时，会话 Cookie（expires_utc=0）
+	// 也算有登录数据。仅 muse.ai 一条（见文件头注释）。
+	allowSession bool
 }
 
 var loginCookieRules = []loginCookieRule{
 	{"google.com", []string{"SID", "HSID", "SSID", "APISID", "SAPISID",
-		"__Secure-1PSID", "__Secure-3PSID", "__Secure-1PAPISID", "__Secure-3PAPISID"}},
+		"__Secure-1PSID", "__Secure-3PSID", "__Secure-1PAPISID", "__Secure-3PAPISID"}, false},
 	{"youtube.com", []string{"SID", "HSID", "SSID", "APISID", "SAPISID",
-		"__Secure-1PSID", "__Secure-3PSID", "LOGIN_INFO"}},
-	{"facebook.com", []string{"c_user", "xs"}},
-	{"instagram.com", []string{"sessionid", "ds_user_id"}},
-	{"x.com", []string{"auth_token"}},
-	{"twitter.com", []string{"auth_token"}},
-	{"tiktok.com", []string{"sessionid", "sessionid_ss", "sid_tt"}},
-	{"douyin.com", []string{"sessionid", "sessionid_ss", "sid_guard"}},
-	{"github.com", []string{"user_session", "__Host-user_session_same_site"}},
-	{"microsoftonline.com", []string{"ESTSAUTH", "ESTSAUTHPERSISTENT"}},
-	{"apple.com", []string{"myacinfo"}},
-	{"amazon.com", []string{"at-main", "x-main"}},
-	{"amazon.co.jp", []string{"at-main", "x-main"}},
-	{"amazon.co.uk", []string{"at-main", "x-main"}},
-	{"amazon.de", []string{"at-main", "x-main"}},
-	{"netflix.com", []string{"NetflixId", "SecureNetflixId"}},
-	{"twitch.tv", []string{"auth-token"}},
-	{"baidu.com", []string{"BDUSS", "STOKEN"}},
-	{"bilibili.com", []string{"SESSDATA", "DedeUserID"}},
-	{"weibo.com", []string{"SUB", "SUBP"}},
-	{"weibo.cn", []string{"SUB", "SUBP"}},
-	{"zhihu.com", []string{"z_c0"}},
-	{"jd.com", []string{"pt_key", "pin"}},
-	{"taobao.com", []string{"tracknick", "lgc"}},
-	{"tmall.com", []string{"tracknick", "lgc"}},
-	{"xiaohongshu.com", []string{"web_session"}},
-	{"kuaishou.com", []string{"passToken"}},
-	{"qq.com", []string{"p_skey", "skey"}},
+		"__Secure-1PSID", "__Secure-3PSID", "LOGIN_INFO"}, false},
+	{"facebook.com", []string{"c_user", "xs"}, false},
+	{"instagram.com", []string{"sessionid", "ds_user_id"}, false},
+	{"x.com", []string{"auth_token"}, false},
+	{"twitter.com", []string{"auth_token"}, false},
+	{"tiktok.com", []string{"sessionid", "sessionid_ss", "sid_tt"}, false},
+	{"douyin.com", []string{"sessionid", "sessionid_ss", "sid_guard"}, false},
+	{"github.com", []string{"user_session", "__Host-user_session_same_site"}, false},
+	{"microsoftonline.com", []string{"ESTSAUTH", "ESTSAUTHPERSISTENT"}, false},
+	{"apple.com", []string{"myacinfo"}, false},
+	{"amazon.com", []string{"at-main", "x-main"}, false},
+	{"amazon.co.jp", []string{"at-main", "x-main"}, false},
+	{"amazon.co.uk", []string{"at-main", "x-main"}, false},
+	{"amazon.de", []string{"at-main", "x-main"}, false},
+	{"netflix.com", []string{"NetflixId", "SecureNetflixId"}, false},
+	{"twitch.tv", []string{"auth-token"}, false},
+	{"baidu.com", []string{"BDUSS", "STOKEN"}, false},
+	{"bilibili.com", []string{"SESSDATA", "DedeUserID"}, false},
+	{"weibo.com", []string{"SUB", "SUBP"}, false},
+	{"weibo.cn", []string{"SUB", "SUBP"}, false},
+	{"zhihu.com", []string{"z_c0"}, false},
+	{"jd.com", []string{"pt_key", "pin"}, false},
+	{"taobao.com", []string{"tracknick", "lgc"}, false},
+	{"tmall.com", []string{"tracknick", "lgc"}, false},
+	{"xiaohongshu.com", []string{"web_session"}, false},
+	{"kuaishou.com", []string{"passToken"}, false},
+	{"qq.com", []string{"p_skey", "skey"}, false},
+	{"muse.ai", []string{"hatch_sess"}, true},
+	{"claude.ai", []string{"sessionKey"}, false},
+	{"chatgpt.com", []string{"__Secure-next-auth.session-token",
+		"__Secure-next-auth.session-token.0",
+		"__Secure-next-auth.session-token.1"}, false},
 }
 
-// isLoginCookie 判断一条 Cookie（域名+名字）是不是名单里的登录 Cookie。
-func isLoginCookie(hostKey, name string) bool {
+// loginRuleFor 返回一条 Cookie 命中的登录规则，没命中返回 nil。
+func loginRuleFor(hostKey, name string) *loginCookieRule {
 	host := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(hostKey)), ".")
 	if host == "" || name == "" {
-		return false
+		return nil
 	}
-	for _, rule := range loginCookieRules {
+	for i := range loginCookieRules {
+		rule := &loginCookieRules[i]
 		if host != rule.hostSuffix && !strings.HasSuffix(host, "."+rule.hostSuffix) {
 			continue
 		}
 		for _, n := range rule.names {
 			if name == n {
-				return true
+				return rule
 			}
 		}
 	}
-	return false
+	return nil
+}
+
+// isLoginCookie 判断一条 Cookie（域名+名字）是不是名单里的登录 Cookie。
+func isLoginCookie(hostKey, name string) bool {
+	return loginRuleFor(hostKey, name) != nil
 }
 
 // cookiesFilePaths 是 Chrome/Edge 用户目录里 Cookies 数据库的
@@ -625,16 +651,20 @@ func cookiesDBHasLogin(data, wal []byte, now time.Time) (bool, bool) {
 		want[expiresIdx] = true
 	}
 	// Chrome 时间：1601-01-01 起的微秒。expires_utc=0 是
-	// 会话 Cookie（关浏览器就没，登录态不靠它），不算。
+	// 会话 Cookie，一般不算登着；规则 allowSession 的
+	// （muse.ai）例外，实测关浏览器再开仍登着。
 	nowChrome := (now.Unix() + 11644473600) * 1000000
 	has := false
 	db.walkTable(rootPage, want, func(c map[int]string) bool {
-		if !isLoginCookie(c[hostIdx], c[nameIdx]) {
+		rule := loginRuleFor(c[hostIdx], c[nameIdx])
+		if rule == nil {
 			return true
 		}
 		if expiresIdx >= 0 {
 			exp := atoi64Safe(c[expiresIdx])
-			if exp <= nowChrome {
+			if exp == 0 && rule.allowSession {
+				// 会话 Cookie 但登录态实际留着，算有登录数据。
+			} else if exp <= nowChrome {
 				return true // 已过期/会话 Cookie，不算登着
 			}
 		}
