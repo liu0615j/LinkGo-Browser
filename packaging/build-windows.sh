@@ -6,7 +6,7 @@
 # 可调环境变量：GO / OUTPUT_DIR / SINGBOX_ZIP / SKIP_TESTS=1
 set -euo pipefail
 
-VERSION="0.1.13"
+VERSION="0.1.16"
 SINGBOX_VERSION="1.14.9"
 SINGBOX_ASSET="sing-box-${SINGBOX_VERSION}-windows-amd64.zip"
 SINGBOX_URL="https://github.com/SagerNet/sing-box/releases/download/v${SINGBOX_VERSION}/${SINGBOX_ASSET}"
@@ -32,7 +32,8 @@ CACHE="$ROOT/.cache/packaging"
 OUTPUT_DIR="${OUTPUT_DIR:-$HOME/workspace/your_files}"
 mkdir -p "$CACHE/tmp" "$ROOT/.cache/tmp" "$OUTPUT_DIR"
 export GOCACHE="$ROOT/.cache/go-build" GOPATH="$ROOT/.cache/gopath" \
-  TMPDIR="$ROOT/.cache/tmp" GOTMPDIR="$ROOT/.cache/tmp" GOPROXY=off CGO_ENABLED=0
+  TMPDIR="$ROOT/.cache/tmp" GOTMPDIR="$ROOT/.cache/tmp" CGO_ENABLED=0
+if [ -d "$ROOT/vendor" ]; then export GOPROXY=off; fi
 
 sha256_of() { sha256sum "$1" | awk '{print $1}'; }
 
