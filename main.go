@@ -47,6 +47,7 @@ func decideInstanceAction(runningVersion, currentVersion string, running bool) i
 func main() {
 	portFlag := flag.Int("port", 18768, "面板端口")
 	noOpen := flag.Bool("no-open", false, "不自动打开面板（测试用）")
+	browserFlag := flag.Bool("browser", false, "改用系统浏览器打开面板（排查用）")
 	flag.Parse()
 
 	// 先看有没有旧版在运行，再读数据（换版时要等旧版退出后再读，
@@ -54,12 +55,12 @@ func main() {
 	if ver, ok := pingInstance(*portFlag); ok {
 		switch decideInstanceAction(ver, AppVersion, true) {
 		case actionOpenPanel:
-			if !*noOpen {
+			if !*noOpen && !showInstance(*portFlag) {
 				openURL(fmt.Sprintf("http://127.0.0.1:%d/?notice=running&v=%s", *portFlag, ver))
 			}
 			return
 		case actionPromptReplace:
-			msg := fmt.Sprintf("旧版 %s 还在运行（只关掉面板页面不算退出）。\n\n点「是」：关闭旧版并打开新版 %s（已打开的环境窗口会一起关闭，登录状态不会丢）。\n点「否」：继续用旧版，只打开旧版面板。",
+			msg := fmt.Sprintf("旧版 %s 还在运行（只关掉面板窗口不算退出）。\n\n点「是」：关闭旧版并打开新版 %s（已打开的环境窗口会一起关闭，登录状态不会丢）。\n点「否」：继续用旧版，只打开旧版面板。",
 				ver, AppVersion)
 			if !confirmBox(AppName+" 更新", msg) {
 				if !*noOpen {
@@ -92,15 +93,25 @@ func main() {
 		return
 	}
 	logLine(dir, fmt.Sprintf("启动 %s v%s，面板端口 %d", AppName, AppVersion, port))
-	if !*noOpen {
-		go func() {
-			time.Sleep(300 * time.Millisecond)
-			openURL(fmt.Sprintf("http://127.0.0.1:%d/", port))
-		}()
-	}
 	srv := &http.Server{Handler: a.routes()}
-	if err := srv.Serve(ln); err != nil {
-		logLine(dir, "面板服务停止")
+	go func() {
+		if err := srv.Serve(ln); err != nil {
+			logLine(dir, "面板服务停止")
+		}
+	}()
+	if *noOpen {
+		select {}
+	}
+	panelURL := fmt.Sprintf("http://127.0.0.1:%d/", port)
+	if *browserFlag {
+		openURL(panelURL)
+		select {}
+	}
+	// 独立窗口显示面板，不进 Edge；关窗只隐藏，环境继续运行。
+	if err := runPanelWindow(panelURL, dir, func(show func()) { a.showWindow = show }); err != nil {
+		logLine(dir, "独立窗口打开失败，改用浏览器："+err.Error())
+		openURL(panelURL)
+		select {}
 	}
 }
 
@@ -167,4 +178,15 @@ func openURL(url string) {
 func fatalBox(msg string) {
 	fmt.Fprintln(os.Stderr, msg)
 	showMessageBox(AppName, msg)
+}
+
+// showInstance 让已在运行的同版本把独立面板窗口唤到前面。
+func showInstance(port int) bool {
+	client := &http.Client{Timeout: 1500 * time.Millisecond}
+	resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/api/window/show", port))
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	return resp.StatusCode == http.StatusOK
 }

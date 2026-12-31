@@ -33,7 +33,7 @@ func addMissingEnv(a *app, name, country, lang, tz string, opened bool) {
 }
 
 func TestVersion019(t *testing.T) {
-	if AppVersion != "0.1.13" {
+	if AppVersion != "0.1.16" {
 		t.Fatalf("version not bumped: %s", AppVersion)
 	}
 	if decideInstanceAction("0.1.8", AppVersion, true) != actionPromptReplace {

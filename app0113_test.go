@@ -184,12 +184,12 @@ b3VyY2VfdHlwZSBJTlRFR0VSIERFRkFVTFQgMCxoYXNfY3Jvc3Nfc2l0ZV9hbmNlc3RvciBJTlRFR0VS
 VUUoaG9zdF9rZXksIHRvcF9mcmFtZV9zaXRlX2tleSwgaGFzX2Nyb3NzX3NpdGVfYW5jZXN0b3IsIG5hbWUsIHBhdGgsIHNvdXJj
 ZV9zY2hlbWUsIHNvdXJjZV9wb3J0KSk=`
 
-func TestVersion0113(t *testing.T) {
-	if AppVersion != "0.1.13" {
+func TestVersion0116(t *testing.T) {
+	if AppVersion != "0.1.16" {
 		t.Fatalf("version not bumped: %s", AppVersion)
 	}
-	if decideInstanceAction("0.1.12", AppVersion, true) != actionPromptReplace {
-		t.Fatal("0.1.12 running + 0.1.13 double-click should prompt replace")
+	if decideInstanceAction("0.1.15", AppVersion, true) != actionPromptReplace {
+		t.Fatal("0.1.15 running + 0.1.16 double-click should prompt replace")
 	}
 }
 

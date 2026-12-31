@@ -24,6 +24,8 @@ import (
 
 type app struct {
 	st *store
+	// showWindow 把独立面板窗口唤到前面（重复双击时用），main 注入。
+	showWindow func()
 	// 以下为测试注入点，生产为 nil 时走真实实现。
 	startProxyFn    func(node configimport.Node, timeout time.Duration) (*exec.Cmd, int, string, string, string, error)
 	findBrowserFn   func() (string, string)
@@ -98,6 +100,7 @@ func (a *app) routes() http.Handler {
 	mux.HandleFunc("/api/backup/export", a.handleBackupExport)
 	mux.HandleFunc("/api/backup/import", a.handleBackupImport)
 	mux.HandleFunc("/api/quit", a.handleQuit)
+	mux.HandleFunc("/api/window/show", a.handleWindowShow)
 	return mux
 }
 
@@ -1775,4 +1778,14 @@ func maskedSourceURL(raw string) string {
 		host = u.Hostname()
 	}
 	return "https://" + host + "/#sha256=" + hex.EncodeToString(sum[:8])
+}
+
+// handleWindowShow 把独立面板窗口唤到前面（重复双击软件时调用）。
+func (a *app) handleWindowShow(w http.ResponseWriter, r *http.Request) {
+	if a.showWindow == nil {
+		writeErr(w, "独立窗口还没打开")
+		return
+	}
+	a.showWindow()
+	writeJSON(w, map[string]any{"ok": true})
 }

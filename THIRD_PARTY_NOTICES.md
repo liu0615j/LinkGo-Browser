@@ -38,3 +38,10 @@
 - 导入解析、配置生成与面板为本项目自有代码（部分复用同作者链行
   LinkGo 的解析/配置生成代码）。本项目以 GNU General Public License
   v3.0 or later 开源、免费分发（见仓库根 LICENSE）。
+
+## go-webview2 / go-winloader / golang.org/x/sys（独立窗口）
+
+- 独立面板窗口用公开库 github.com/jchv/go-webview2（MIT）调用系统
+  Microsoft WebView2 Runtime 显示面板；其依赖 github.com/jchv/go-winloader
+  与 golang.org/x/sys（BSD-3-Clause）随源码 vendor/ 提供，许可证原文在
+  vendor/ 各目录内。

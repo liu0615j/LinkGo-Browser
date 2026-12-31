@@ -263,7 +263,7 @@ func stateEnvs(t *testing.T, h http.Handler) []map[string]any {
 }
 
 func TestVersion0112(t *testing.T) {
-	if AppVersion != "0.1.13" {
+	if AppVersion != "0.1.16" {
 		t.Fatalf("version not bumped: %s", AppVersion)
 	}
 	if decideInstanceAction("0.1.12", AppVersion, true) != actionPromptReplace {
